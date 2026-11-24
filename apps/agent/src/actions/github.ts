@@ -125,8 +125,9 @@ export class GitHubReadTool implements ActionTool {
     let repo: string;
     let projectKey: string | undefined;
     let repositoryId: number | undefined;
-    if (typed) {
-      const requestedProject = args.projectKey;
+    const mandateProject = context?.project?.toLowerCase();
+    if (typed || mandateProject !== undefined) {
+      const requestedProject = !typed && args.projectKey === undefined ? mandateProject : args.projectKey;
       if (
         typeof requestedProject !== "string" ||
         !PROJECT_KEY_PATTERN.test(requestedProject)
@@ -138,10 +139,7 @@ export class GitHubReadTool implements ActionTool {
       if (context?.taskId !== undefined && context.project === undefined) {
         throw new ToolRejectedError("typed GitHub reads require a task mandate project");
       }
-      if (
-        context?.project !== undefined &&
-        context.project.toLowerCase() !== requestedProject
-      ) {
+      if (mandateProject !== undefined && mandateProject !== requestedProject) {
         throw new ToolRejectedError(
           "projectKey does not match the task mandate project",
         );
@@ -183,7 +181,9 @@ export class GitHubReadTool implements ActionTool {
           args.repo.toLowerCase() !== repo.toLowerCase()
         ) {
           throw new ToolRejectedError(
-            "repo does not match the active project binding",
+            context?.project === undefined
+              ? "repo does not match the active project binding"
+              : "repo does not match the task project binding",
           );
         }
       }
@@ -197,30 +197,6 @@ export class GitHubReadTool implements ActionTool {
         throw new ToolRejectedError("repo must be owner/name");
       }
       repo = requestedRepo;
-      if (
-        context?.project !== undefined &&
-        this.#config.resolveProject !== undefined
-      ) {
-        let binding: GitHubProjectBinding | undefined;
-        try {
-          binding = this.#config.resolveProject(context.project.toLowerCase());
-        } catch {
-          throw new ToolRejectedError("GitHub project binding lookup failed");
-        }
-        if (
-          binding === undefined ||
-          binding.status !== "active" ||
-          typeof binding.credentialRef !== "string" ||
-          !CREDENTIAL_REF_PATTERN.test(binding.credentialRef) ||
-          binding.repositoryFullName.toLowerCase() !== repo.toLowerCase()
-        ) {
-          throw new ToolRejectedError(
-            "repo does not match the task project binding",
-          );
-        }
-        projectKey = binding.projectKey;
-        repositoryId = binding.repositoryId;
-      }
     }
     if (!this.#allowed.has(repo.toLowerCase())) {
       throw new ToolRejectedError("repository is not in the allow list");
@@ -254,7 +230,7 @@ export class GitHubReadTool implements ActionTool {
       return { operation, repo, ...project, number, limit };
     }
     if (operation === "ref") {
-      const ref = args.ref;
+      const ref = typeof args.ref === "string" ? args.ref : asObject(args.ref).ref;
       if (
         typeof ref !== "string" ||
         !REF_PATTERN.test(ref) ||
