@@ -496,6 +496,42 @@ async function completeReview(options: FakeGitHubOptions = {}) {
 }
 
 describe("read-only project review E2E (fake GitHub API)", () => {
+  it("delivers a verified report after three successive receipt-driven assignments", async () => {
+    const { services } = setup();
+    const task = services.taskService.create({
+      ownerId: services.owner.id,
+      conversationId: services.conversation.id,
+      sourceKey: "inspection:sequential-reads",
+      goal: "Inspect the project and recommend one next step",
+      completionCriteria: JSON.stringify({ verifier: "github-read", repo: REPO, requireStructuredClaims: true }),
+      mandate: { project: PROJECT_KEY, resources: ["github"], tools: ["github.read"] },
+    });
+    for (const operation of ["ref", "file", "issues"]) {
+      const proposal = READS.find((read) => read.args.operation === operation);
+      assert.ok(proposal);
+      services.runtime.defaultAnswer = { status: "answered", text: JSON.stringify({
+        status: "working", summary: `Read ${operation}`, proposedActions: [proposal], evidence: [],
+      }) };
+      await services.effectDispatcher.drain(3); // dispatch, report, execute
+      assert.ok(services.actions.listByTask(task.id).some(
+        (action) => action.args.operation === operation && action.status === "succeeded",
+      ));
+    }
+    const url = `https://github.com/${REPO}/issues/60`;
+    const summary = `Prioritize the open issue: ${url}`;
+    services.runtime.defaultAnswer = { status: "answered", text: JSON.stringify({
+      status: "ready", summary, evidence: [{ kind: "github", value: url }],
+      githubClaims: [{ kind: "github_item", repo: REPO, operation: "issues", item: "60", field: "state", value: "open" }],
+    }) };
+    await services.effectDispatcher.drain(10);
+    const final = services.tasks.get(task.id);
+    assert.equal(final?.status, "succeeded", final?.lastError ?? "expected a verified task");
+    assert.ok((await deliverFeishu(services)).some((text) => text.includes(summary)));
+    assert.ok(services.store.listRecentOutbox(50).some((row) =>
+      row.taskId === task.id && row.conversationId === services.conversation.platformConversationId &&
+      row.text.includes(summary) && row.platformMessageId !== undefined));
+  });
+
   it("runs binding → typed reads → verified findings/drafts → Feishu outbox", async () => {
     const { services, task, github } = await completeReview();
     const verified = services.tasks.get(task.id) as TaskRecord;

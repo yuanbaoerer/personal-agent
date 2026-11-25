@@ -332,17 +332,11 @@ export class TaskService {
     return task.planId !== undefined && task.planStepKey === undefined;
   }
 
-  /**
-   * A read-only project review legitimately needs several tool rounds before
-   * it can report findings. Grant a bounded extra allowance only for that
-   * skill; other tasks keep the configured attempt budget.
-   */
+  /** Keep assignment ordinals monotonic for fencing. Only productive rounds
+   * earn a continuation; each dispatch still passes the model budget gate. */
   #attemptLimit(task: TaskRecord): number {
-    const reviewExtra =
-      task.mandate.skills?.includes("github.project-review") === true ? 3 : 0;
-    return (
-      this.#maxTaskAttempts + reviewExtra + this.#tasks.countInputs(task.id)
-    );
+    return this.#maxTaskAttempts + this.#tasks.countInputs(task.id)
+      + this.#actions.countSuccessfulRounds(task.id, task.revision);
   }
 
   #activePluginIds(): string[] {

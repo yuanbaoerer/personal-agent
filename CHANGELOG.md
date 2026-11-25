@@ -4,6 +4,7 @@ All notable changes are recorded here. This project does not yet have a stable r
 
 ## Unreleased
 
+- A Worker can continue after a successful tool round without spending a failure retry. The scheduler counts one continuation per fully successful assignment batch in the current task revision, instead of granting a fixed extra allowance to the project-review skill. Model and tool quotas still apply to those rounds.
 - Schedule policies now support `weekly` cadence with an explicit weekday and owner-scoped internal status reports (`/schedule new internal ...`) that use `state.summary` plus the state-read verifier. Internal reads are bound to the confirmed policy/version and rechecked before execution, so an edit or pause blocks an in-flight read. Schema 29 rebuilds the policy/run tables in place and preserves existing GitHub policies and run history. 673 deterministic tests pass.
 - Project inspection: a Worker can list issues and PRs using its mandated project without repeating `owner/name`. Ref reads normalize a nested `ref` value before applying the same safe-ref validation. Explicit repository and project mismatches are still rejected.
 - The bound Feishu owner can pair an explicitly opened omp session on the Node host through a private Unix socket. Workspace edits, exact one-shot mobile test approvals, progress and cancellation run against that terminal rather than granting the server shell access. Paired turns are excluded from the general Router transcript. 659 deterministic tests pass.

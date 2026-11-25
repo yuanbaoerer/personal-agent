@@ -221,6 +221,20 @@ export class ActionRepository {
       .map(mapAction);
   }
 
+  /** A batch of receipts feeds one subsequent assignment, not one per action. */
+  countSuccessfulRounds(taskId: string, revision: number): number {
+    const [row] = this.#db.all<{ count: number }>(
+      `SELECT COUNT(*) AS count FROM (
+         SELECT fencing_token FROM pa_actions
+         WHERE task_id = ? AND task_revision = ?
+         GROUP BY fencing_token
+         HAVING COUNT(*) = COUNT(CASE WHEN status = 'succeeded' AND evidence_json IS NOT NULL THEN 1 END)
+       )`,
+      taskId, revision,
+    );
+    return Number(row?.count ?? 0);
+  }
+
   /** Tool calls consumed under one stable budget key (task or plan lineage). */
   countByBudgetKey(budgetKey: string): number {
     const row = this.#db.all<{ count: number }>(
