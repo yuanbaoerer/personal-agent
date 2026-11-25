@@ -51,6 +51,9 @@ const GITHUB_MANIFEST = parsePluginManifest({
         "In report evidence use kind=github and cite only a receipt's source or item url " +
         "(a successful issues/pulls/commits read also backs the repository listing page); " +
         "any unbacked URL makes the report unverifiable. " +
+        "Completion criteria set requireStructuredClaims: a ready report with zero githubClaims is rejected. " +
+        "Add one claim per stated GitHub fact (issue/PR state, merged, file exists at a revision, check conclusion) " +
+        "using the exact item, revision and value from the receipt. " +
         'Example args: {"operation":"ref","projectKey":"<key>","ref":"heads/main"} (ref is a string); ' +
         '{"operation":"issues","projectKey":"<key>","limit":20} (pulls uses the same fields). ' +
         "For bound tasks, use the mandated projectKey; the host resolves its repo. Unbound lists require repo=owner/name. " +

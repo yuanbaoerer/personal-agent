@@ -1872,6 +1872,7 @@ function workerPrompt(
       '{"kind":"github_item","repo":"owner/name","operation":"pulls","item":"45","field":"merged","value":true}]}',
       "Claims are checked against the matching GitHub receipt; omit unverifiable free text.",
       "In report evidence use kind=github and cite only a receipt's source or item url (a successful issues/pulls/commits read also backs the repository listing page); any unbacked URL makes the report unverifiable.",
+      "Completion criteria set requireStructuredClaims: a ready report with zero githubClaims is rejected. Add one claim per stated GitHub fact using the exact item, revision and value from the receipt.",
     );
   }
   if (task.mandate.skills?.includes("github.project-review") === true) {
