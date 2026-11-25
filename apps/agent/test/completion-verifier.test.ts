@@ -353,6 +353,57 @@ describe("TaskCompletionVerifier", () => {
     assert.equal(current?.verification?.verdict, "succeeded");
   });
 
+  it("accepts the canonical listing page of a successful list read", () => {
+    const services = setup();
+    const task = createTask(services);
+    const assignment = claim(services);
+    const sha = "a".repeat(40);
+    const source = `https://github.com/owner/repo/blob/${sha}/docs/21.md`;
+    insertSucceededGithubCustom(
+      services,
+      task.id,
+      assignment,
+      { operation: "file", projectKey: "personal-agent", repo: "owner/repo", sha, path: "docs/21.md" },
+      { operation: "file", repo: "owner/repo", projectKey: "personal-agent", repositoryId: 101, commitSha: sha, source },
+    );
+    insertSucceededGithubList(services, task.id, assignment, "pulls", []);
+    services.taskService.report(
+      assignment.assignment.id,
+      assignment.assignment.fencingToken,
+      assignment.assignment.taskRevision,
+      ready("no open pull requests", [
+        { kind: "github", value: source },
+        { kind: "github", value: "https://github.com/owner/repo/pulls" },
+      ]),
+    );
+    const current = services.tasks.get(task.id);
+    assert.equal(current?.status, "succeeded", current?.verification?.reason ?? "expected success");
+    assert.equal(current?.verification?.verdict, "succeeded");
+  });
+
+  it("names a cited URL that no receipt backs", () => {
+    const services = setup();
+    const task = createTask(services);
+    const assignment = claim(services);
+    insertSucceededAction(services, task.id, assignment);
+    const invented = `https://github.com/owner/repo/blob/${"b".repeat(40)}/invented.md`;
+    services.taskService.report(
+      assignment.assignment.id,
+      assignment.assignment.fencingToken,
+      assignment.assignment.taskRevision,
+      ready("repo checked", [
+        { kind: "github", value: "https://github.com/owner/repo" },
+        { kind: "github", value: invented },
+      ]),
+    );
+    const current = services.tasks.get(task.id);
+    assert.equal(current?.status, "needs_review");
+    assert.ok(
+      current?.verification?.reason.includes(invented),
+      current?.verification?.reason ?? "expected a verifier reason",
+    );
+  });
+
   it("marks a GitHub claim without an executor receipt as needs_review", () => {
     const services = setup();
     const task = createTask(services);
@@ -582,7 +633,7 @@ describe("TaskCompletionVerifier", () => {
     assert.equal(mismatched.tasks.get(second.id)?.status, "needs_review");
     assert.match(
       mismatched.tasks.get(second.id)?.verification?.missing.join(",") ?? "",
-      /verified GitHub source/,
+      /receipt-backed URL instead of https:\/\/github\.com\/other\/repo/,
     );
     assert.equal(
       mismatched.tasks.get(second.id)?.verification?.externalFactsVerified,
@@ -648,7 +699,7 @@ describe("TaskCompletionVerifier", () => {
     assert.equal(services.tasks.get(task.id)?.status, "needs_review");
     assert.match(
       services.tasks.get(task.id)?.verification?.missing.join(",") ?? "",
-      /verified GitHub source/,
+      /receipt-backed URL instead of.*issues\/999/,
     );
   });
 

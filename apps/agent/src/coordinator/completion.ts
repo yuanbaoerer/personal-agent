@@ -233,6 +233,16 @@ function allowedActionUrls(actions: readonly ActionRecord[]): Set<string> {
       collectUrlField(action.externalRef, urls);
     }
     collectEvidenceUrls(action.evidence, urls);
+    // A successful list read backs the canonical listing page even though the
+    // receipt itself only carries the repository root as its source.
+    const operation = action.args.operation;
+    const repo = action.args.repo;
+    if (
+      typeof repo === "string" &&
+      (operation === "issues" || operation === "pulls" || operation === "commits")
+    ) {
+      collectUrlField(`https://github.com/${repo}/${operation}`, urls);
+    }
   }
   return urls;
 }
@@ -241,24 +251,26 @@ function reportHasVerifiedGithubSource(
   report: WorkerReport,
   repo: string,
   allowed: ReadonlySet<string>,
-): boolean {
+): { ok: boolean; cited: number; rejected: string[] } {
   const prefix = `https://github.com/${repo.toLowerCase()}`;
   let cited = 0;
+  const rejected: string[] = [];
   for (const item of report.evidence) {
     for (const match of item.value.matchAll(
       /https:\/\/github\.com\/[^\s"'<>\])，。；：、！？【】（）《》〈〉「」』]+/gi,
     )) {
-      const url = normalizeGithubUrl(match[0].replace(/[.,;:]+$/, ""));
+      const raw = match[0].replace(/[.,;:]+$/, "");
+      const url = normalizeGithubUrl(raw);
       if (url === undefined) {
         continue;
       }
       cited += 1;
       if (!(url === prefix || url.startsWith(`${prefix}/`)) || !allowed.has(url)) {
-        return false;
+        rejected.push(raw);
       }
     }
   }
-  return cited > 0;
+  return { ok: cited > 0 && rejected.length === 0, cited, rejected };
 }
 
 /**
@@ -1145,14 +1157,22 @@ export class TaskCompletionVerifier {
 
     const sourceRepo = expectedRepo;
     const allowed = allowedActionUrls(accepted);
-    if (!reportHasVerifiedGithubSource(report, sourceRepo, allowed)) {
+    const sourceCheck = reportHasVerifiedGithubSource(report, sourceRepo, allowed);
+    if (!sourceCheck.ok) {
+      const rejectedUrl = sourceCheck.rejected[0];
       return this.#verdict(
         "github-read",
         "needs_review",
-        "report has no source URL from the verified GitHub read",
+        rejectedUrl === undefined
+          ? "report has no source URL from the verified GitHub read"
+          : `report cites a URL with no matching receipt: ${rejectedUrl}`,
         {
           checked: [...structural.checked, "github_action_receipt", "github_source_url"],
-          missing: [`verified GitHub source URL in report evidence`],
+          missing: [
+            rejectedUrl === undefined
+              ? "verified GitHub source URL in report evidence"
+              : `receipt-backed URL instead of ${rejectedUrl}`,
+          ],
           evidenceRefs: accepted
             .map((action) => action.externalRef ?? `action:${action.id}`)
             .filter((value): value is string => typeof value === "string"),
