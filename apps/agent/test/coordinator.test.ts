@@ -813,6 +813,43 @@ describe("task and assignment coordination", () => {
     assert.equal(services.tasks.get(task.id)?.status, "needs_review");
   });
 
+  it("repairs a structurally invalid ready report once", async () => {
+    const services = createServices();
+    const task = services.taskService.create({
+      ownerId: services.owner.id,
+      conversationId: services.conversation.id,
+      sourceKey: "source:repair-structural",
+      goal: "answer",
+      completionCriteria: "done",
+    });
+    const first = services.tasks.claimNext(new Date().toISOString(), 60_000, 2);
+    assert.ok(first);
+    const invalid = { status: "ready" as const, summary: "done", evidence: [] };
+    services.taskService.report(
+      first.assignment.id,
+      first.assignment.fencingToken,
+      first.assignment.taskRevision,
+      invalid,
+    );
+    assert.equal(services.tasks.get(task.id)?.status, "queued");
+    assert.match(
+      services.store.listRecentOutbox(10).map((row) => row.text).join("\n"),
+      /自动补一轮/,
+    );
+
+    const outcome = await services.taskService.handleDispatch({ taskId: task.id });
+    assert.equal(outcome.status, "done");
+    const second = services.tasks.listActiveAssignments(task.id)[0];
+    assert.ok(second);
+    services.taskService.report(
+      second.id,
+      second.fencingToken,
+      second.taskRevision,
+      invalid,
+    );
+    assert.equal(services.tasks.get(task.id)?.status, "failed");
+  });
+
   it("retries once when the worker answer is not valid JSON", async () => {
     const services = createServices();
     const task = services.taskService.create({

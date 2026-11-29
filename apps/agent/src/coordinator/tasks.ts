@@ -1400,6 +1400,44 @@ export class TaskService {
         const completion = this.#completion.verify(task, report, {
           latestInputAt: latestInput?.createdAt,
         });
+        if (
+          completion.verdict !== "succeeded" &&
+          this.#repairRejectedReports &&
+          this.#repairsFor(task.id, task.revision) === 0
+        ) {
+          const requeued = this.#store.db.transaction(() => {
+            this.#store.recordAudit({
+              event: "task.repair_requested",
+              subjectType: "task",
+              subjectId: task.id,
+              after: {
+                revision: task.revision,
+                verifier: completion.verification.verifier,
+                reason: completion.verification.reason,
+                missing: completion.verification.missing,
+              },
+              traceId: `task:${task.id}`,
+              occurredAt: now,
+            });
+            return this.#tasks.updateTask(task.id, task.revision, {
+              status: "queued",
+              lastError: completion.verification.reason,
+              verification: completion.verification,
+              updatedAt: now,
+            });
+          });
+          if (requeued !== undefined) {
+            this.#enqueueDispatch(requeued, now);
+            void this.#wake.wake();
+            this.#reply(
+              task,
+              "status",
+              `核验未通过，已自动补一轮修正：${completion.verification.reason}`,
+              `repair:${assignment.id}`,
+            );
+          }
+          return { status: "done" };
+        }
         if (completion.verdict === "failed") {
           const updated = this.#tasks.updateTask(task.id, task.revision, {
             status: "failed",
@@ -1419,43 +1457,6 @@ export class TaskService {
           return { status: "done" };
         }
         if (completion.verdict === "needs_review") {
-          if (
-            this.#repairRejectedReports &&
-            this.#repairsFor(task.id, task.revision) === 0
-          ) {
-            const requeued = this.#store.db.transaction(() => {
-              this.#store.recordAudit({
-                event: "task.repair_requested",
-                subjectType: "task",
-                subjectId: task.id,
-                after: {
-                  revision: task.revision,
-                  verifier: completion.verification.verifier,
-                  reason: completion.verification.reason,
-                  missing: completion.verification.missing,
-                },
-                traceId: `task:${task.id}`,
-                occurredAt: now,
-              });
-              return this.#tasks.updateTask(task.id, task.revision, {
-                status: "queued",
-                lastError: completion.verification.reason,
-                verification: completion.verification,
-                updatedAt: now,
-              });
-            });
-            if (requeued !== undefined) {
-              this.#enqueueDispatch(requeued, now);
-              void this.#wake.wake();
-              this.#reply(
-                task,
-                "status",
-                `核验未通过，已自动补一轮修正：${completion.verification.reason}`,
-                `repair:${assignment.id}`,
-              );
-            }
-            return { status: "done" };
-          }
           const updated = this.#tasks.updateTask(task.id, task.revision, {
             status: "needs_review",
             resultRef: report.summary,
