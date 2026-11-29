@@ -53,7 +53,7 @@ const GITHUB_MANIFEST = parsePluginManifest({
         "any unbacked URL makes the report unverifiable. " +
         "Completion criteria set requireStructuredClaims: a ready report with zero githubClaims is rejected. " +
         "Add one claim per stated GitHub fact (issue/PR state, merged, file exists at a revision, check conclusion) " +
-        "using the exact item, revision and value from the receipt. " +
+        "using the exact item, revision and value from the receipt. Keep the receipt's JSON type: booleans stay true/false, not strings. " +
         'Example args: {"operation":"ref","projectKey":"<key>","ref":"heads/main"} (ref is a string); ' +
         '{"operation":"issues","projectKey":"<key>","limit":20} (pulls uses the same fields). ' +
         "For bound tasks, use the mandated projectKey; the host resolves its repo. Unbound lists require repo=owner/name. " +

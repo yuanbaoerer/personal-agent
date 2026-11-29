@@ -404,6 +404,61 @@ describe("TaskCompletionVerifier", () => {
     );
   });
 
+  it("accepts boolean claims written as strings", () => {
+    const services = setup();
+    const task = createTask(services, {
+      criteria:
+        '{"verifier":"github-read","repo":"owner/repo","requiredEvidenceKinds":["github"],"requireStructuredClaims":true}',
+    });
+    const assignment = claim(services);
+    insertSucceededGithubPull(services, task.id, assignment, 140, false);
+    services.taskService.report(
+      assignment.assignment.id,
+      assignment.assignment.fencingToken,
+      assignment.assignment.taskRevision,
+      {
+        ...ready("pull checked", [
+          { kind: "github", value: "https://github.com/owner/repo/pull/140" },
+        ]),
+        githubClaims: [
+          { kind: "github_item", repo: "owner/repo", operation: "pulls", item: "140", field: "draft", value: "false" },
+          { kind: "github_item", repo: "owner/repo", operation: "pulls", item: "140", field: "merged", value: "false" },
+        ],
+      },
+    );
+    const current = services.tasks.get(task.id);
+    assert.equal(current?.status, "succeeded", current?.verification?.reason ?? "expected success");
+  });
+
+  it("still rejects a boolean claim that contradicts the receipt", () => {
+    const services = setup();
+    const task = createTask(services, {
+      criteria:
+        '{"verifier":"github-read","repo":"owner/repo","requiredEvidenceKinds":["github"],"requireStructuredClaims":true}',
+    });
+    const assignment = claim(services);
+    insertSucceededGithubPull(services, task.id, assignment, 140, false);
+    services.taskService.report(
+      assignment.assignment.id,
+      assignment.assignment.fencingToken,
+      assignment.assignment.taskRevision,
+      {
+        ...ready("pull checked", [
+          { kind: "github", value: "https://github.com/owner/repo/pull/140" },
+        ]),
+        githubClaims: [
+          { kind: "github_item", repo: "owner/repo", operation: "pulls", item: "140", field: "merged", value: "true" },
+        ],
+      },
+    );
+    const current = services.tasks.get(task.id);
+    assert.equal(current?.status, "needs_review");
+    assert.match(
+      current?.verification?.missing.join(",") ?? "",
+      /github_field_mismatch:pulls:140:merged/,
+    );
+  });
+
   it("marks a GitHub claim without an executor receipt as needs_review", () => {
     const services = setup();
     const task = createTask(services);

@@ -347,6 +347,29 @@ function findSnapshotItem(
   return prefixed.length === 1 ? prefixed[0] : undefined;
 }
 
+function claimValueMatches(
+  actual: unknown,
+  claimed: string | number | boolean,
+): boolean {
+  if (actual === claimed) {
+    return true;
+  }
+  if (typeof actual === "boolean") {
+    return claimed === "true" ? actual : claimed === "false" ? !actual : false;
+  }
+  if (
+    typeof actual === "number" &&
+    typeof claimed === "string" &&
+    claimed.trim() !== ""
+  ) {
+    return Number.isFinite(Number(claimed)) && actual === Number(claimed);
+  }
+  if (typeof actual === "string" && typeof claimed === "number") {
+    return actual === String(claimed);
+  }
+  return false;
+}
+
 function validateGithubClaim(
   claim: GithubClaim,
   actions: readonly ActionRecord[],
@@ -398,7 +421,7 @@ function validateGithubClaim(
       found = true;
       if (Object.hasOwn(item, claim.field)) {
         fieldSeen = true;
-        if (item[claim.field] === claim.value) {
+        if (claimValueMatches(item[claim.field], claim.value)) {
           return undefined;
         }
       }
@@ -489,7 +512,7 @@ function matchTypedClaim(
     }
     if (claim.field === "exists") {
       const exists = item.type === "file" || item.type === "symlink";
-      return exists === claim.value
+      return claimValueMatches(exists, claim.value)
         ? undefined
         : `github_typed_field_mismatch:file:${claim.target}:exists`;
     }
@@ -508,7 +531,7 @@ function matchTypedClaim(
     if (actual === undefined) {
       return `github_typed_field_missing:file:${claim.target}:${claim.field}`;
     }
-    return actual === claim.value
+    return claimValueMatches(actual, claim.value)
       ? undefined
       : `github_typed_field_mismatch:file:${claim.target}:${claim.field}`;
   }
@@ -546,7 +569,7 @@ function matchTypedClaim(
     if (actual === undefined) {
       return `github_typed_field_missing:tree:${claim.target}:${claim.field}`;
     }
-    return actual === claim.value
+    return claimValueMatches(actual, claim.value)
       ? undefined
       : `github_typed_field_mismatch:tree:${claim.target}:${claim.field}`;
   }
@@ -559,7 +582,7 @@ function matchTypedClaim(
     if (actual === undefined) {
       return `github_typed_field_missing:pull_files:${claim.target}:${claim.field}`;
     }
-    return actual === claim.value
+    return claimValueMatches(actual, claim.value)
       ? undefined
       : `github_typed_field_mismatch:pull_files:${claim.target}:${claim.field}`;
   }
@@ -580,7 +603,7 @@ function matchTypedClaim(
   if (actual === undefined) {
     return `github_typed_field_missing:checks:${claim.target}:${claim.field}`;
   }
-  return actual === claim.value
+  return claimValueMatches(actual, claim.value)
     ? undefined
     : `github_typed_field_mismatch:checks:${claim.target}:${claim.field}`;
 }
