@@ -18,7 +18,7 @@ import { createServices, sendText, type TestServices } from "./services.ts";
 const NOW = new Date("2026-01-01T00:00:00.000Z");
 
 function setup() {
-  return createServices({ now: () => NOW });
+  return createServices({ now: () => NOW, repairRejectedReports: false });
 }
 
 function ownerScope(services: TestServices, project?: string): StateReadScope {
@@ -865,7 +865,10 @@ describe("state read authorization and receipts", () => {
 
   it("rejects a receipt read before the latest owner supplement", () => {
     let clock = NOW;
-    const services = createServices({ now: () => clock });
+    const services = createServices({
+      now: () => clock,
+      repairRejectedReports: false,
+    });
     const { task } = services.tasks.insert({
       ownerId: services.owner.id,
       conversationId: services.conversation.id,

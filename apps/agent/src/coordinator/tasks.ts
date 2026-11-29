@@ -86,6 +86,8 @@ export interface TaskServiceDeps {
   maxTaskAttempts?: number;
   budget?: BudgetService;
   completionVerifier?: TaskCompletionVerifier;
+  /** Retry once with the verifier reason instead of stopping at needs_review. */
+  repairRejectedReports?: boolean;
   memories?: MemoryRepository;
   state?: StateReadService;
   /** Capability snapshot pinned on each new task revision. */
@@ -152,6 +154,7 @@ export class TaskService {
   readonly #leaseMs: number;
   readonly #maxAssignmentLifetimeMs: number;
   readonly #maxTaskAttempts: number;
+  readonly #repairRejectedReports: boolean;
   readonly #budget?: BudgetService;
   readonly #completion: TaskCompletionVerifier;
   readonly #memories?: MemoryRepository;
@@ -175,6 +178,7 @@ export class TaskService {
     this.#maxAssignmentLifetimeMs =
       deps.assignmentMaxLifetimeMs ?? 10 * 60_000;
     this.#maxTaskAttempts = deps.maxTaskAttempts ?? 3;
+    this.#repairRejectedReports = deps.repairRejectedReports ?? true;
     this.#budget = deps.budget;
     this.#completion =
       deps.completionVerifier ??
@@ -336,7 +340,44 @@ export class TaskService {
    * earn a continuation; each dispatch still passes the model budget gate. */
   #attemptLimit(task: TaskRecord): number {
     return this.#maxTaskAttempts + this.#tasks.countInputs(task.id)
-      + this.#actions.countSuccessfulRounds(task.id, task.revision);
+      + this.#actions.countSuccessfulRounds(task.id, task.revision)
+      + this.#repairsFor(task.id, task.revision);
+  }
+
+  /** One verifier-driven repair per revision; a repair is not a failure retry. */
+  #repairsFor(taskId: string, revision: number): number {
+    const rows = this.#store.db.all<{ after_json: string }>(
+      "SELECT after_json FROM pa_audit WHERE event = 'task.repair_requested' AND subject_id = ?",
+      taskId,
+    );
+    return rows.filter((row) => {
+      try {
+        return JSON.parse(row.after_json).revision === revision;
+      } catch {
+        return false;
+      }
+    }).length;
+  }
+
+  #repairReason(taskId: string, revision: number): string | undefined {
+    const rows = this.#store.db.all<{ after_json: string }>(
+      "SELECT after_json FROM pa_audit WHERE event = 'task.repair_requested' AND subject_id = ? ORDER BY seq DESC",
+      taskId,
+    );
+    for (const row of rows) {
+      try {
+        const after = JSON.parse(row.after_json) as {
+          revision?: number;
+          reason?: string;
+        };
+        if (after.revision === revision && typeof after.reason === "string") {
+          return after.reason;
+        }
+      } catch {
+        // Ignore an unreadable audit row; the next one may still match.
+      }
+    }
+    return undefined;
   }
 
   #activePluginIds(): string[] {
@@ -960,6 +1001,7 @@ export class TaskService {
           this.#capabilities,
           loadedSkills.skills,
           rejectedSkills,
+          this.#repairReason(claimed.task.id, claimed.task.revision),
         ),
         operationId,
         "app.task",
@@ -1374,6 +1416,43 @@ export class TaskService {
           return { status: "done" };
         }
         if (completion.verdict === "needs_review") {
+          if (
+            this.#repairRejectedReports &&
+            this.#repairsFor(task.id, task.revision) === 0
+          ) {
+            const requeued = this.#store.db.transaction(() => {
+              this.#store.recordAudit({
+                event: "task.repair_requested",
+                subjectType: "task",
+                subjectId: task.id,
+                after: {
+                  revision: task.revision,
+                  verifier: completion.verification.verifier,
+                  reason: completion.verification.reason,
+                  missing: completion.verification.missing,
+                },
+                traceId: `task:${task.id}`,
+                occurredAt: now,
+              });
+              return this.#tasks.updateTask(task.id, task.revision, {
+                status: "queued",
+                lastError: completion.verification.reason,
+                verification: completion.verification,
+                updatedAt: now,
+              });
+            });
+            if (requeued !== undefined) {
+              this.#enqueueDispatch(requeued, now);
+              void this.#wake.wake();
+              this.#reply(
+                task,
+                "status",
+                `核验未通过，已自动补一轮修正：${completion.verification.reason}`,
+                `repair:${assignment.id}`,
+              );
+            }
+            return { status: "done" };
+          }
           const updated = this.#tasks.updateTask(task.id, task.revision, {
             status: "needs_review",
             resultRef: report.summary,
@@ -1816,6 +1895,7 @@ function workerPrompt(
   capabilities?: CapabilityView,
   skills: readonly SkillDocument[] = [],
   rejectedSkills: readonly SkillRejection[] = [],
+  repairReason?: string,
 ): string {
   const lines = [
     "You are a task Worker with a separate context. Work only inside the Mandate.",
@@ -1830,6 +1910,12 @@ function workerPrompt(
     `Goal: ${task.goal}`,
     `Completion criteria: ${task.completionCriteria}`,
     `Mandate: ${JSON.stringify(task.mandate)}`,
+    ...(repairReason === undefined
+      ? []
+      : [
+          `Previous report was rejected by the completion verifier: ${repairReason}`,
+          "Fix exactly that rejection; do not add claims or URLs that no receipt supports.",
+        ]),
     ...(task.mandate.project === undefined
       ? []
       : [

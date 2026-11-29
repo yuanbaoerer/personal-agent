@@ -248,6 +248,7 @@ export function routerPrompt(
       ? [
           "- For read-only GitHub requests, set mandate.resources to include \"github\" and mandate.tools to [\"github.read\"]; do not promise write access.",
           "- For github.read tasks, completionCriteria must be JSON with repo set to the exact owner/name requested (for example {\"repo\":\"owner/name\",\"requiredEvidenceKinds\":[\"github\"]}); never omit repo.",
+          "- Never copy previously fetched GitHub facts, SHAs or URLs into a new task goal as if they were current receipts. State what must be checked; the Worker must obtain its own receipts.",
           "- For 项目评估/审查/对照规划 requests, resolve the owner's project mention against the real bindings below. If exactly one projectKey or repository full name is named, create_task with mandate.project=<projectKey>, tools [\"github.read\"], and state that only evidence-backed findings and drafts will be produced. Never ask for owner/name when the binding already determines it. Do not guess a different repository. Never claim tests or CI passed without a receipt.",
         ]
       : [

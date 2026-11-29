@@ -759,6 +759,60 @@ describe("task and assignment coordination", () => {
     assert.ok(text.includes(source));
   });
 
+  it("requeues one bounded repair when the verifier rejects a ready report", async () => {
+    const services = createServices({
+      github: { token: "token", allowedRepos: ["owner/repo"] },
+    });
+    const task = services.taskService.create({
+      ownerId: services.owner.id,
+      conversationId: services.conversation.id,
+      sourceKey: "source:repair-once",
+      goal: "inspect the repo",
+      completionCriteria: JSON.stringify({
+        verifier: "github-read",
+        repo: "owner/repo",
+        requiredEvidenceKinds: ["github"],
+      }),
+      mandate: { resources: ["chat", "github"], tools: ["github.read"] },
+    });
+    const first = services.tasks.claimNext(new Date().toISOString(), 60_000, 2);
+    assert.ok(first);
+    const report = {
+      status: "ready" as const,
+      summary: "repo checked",
+      evidence: [{ kind: "github", value: "https://github.com/owner/repo" }],
+    };
+    services.taskService.report(
+      first.assignment.id,
+      first.assignment.fencingToken,
+      first.assignment.taskRevision,
+      report,
+    );
+
+    assert.equal(services.tasks.get(task.id)?.status, "queued");
+    assert.match(
+      services.store.listRecentOutbox(10).map((row) => row.text).join("\n"),
+      /自动补一轮/,
+    );
+
+    const outcome = await services.taskService.handleDispatch({ taskId: task.id });
+    assert.equal(outcome.status, "done");
+    assert.match(
+      services.runtime.submissions.at(-1)?.text ?? "",
+      /Previous report was rejected by the completion verifier: no succeeded github\.read action receipt/,
+    );
+
+    const second = services.tasks.listActiveAssignments(task.id)[0];
+    assert.ok(second);
+    services.taskService.report(
+      second.id,
+      second.fencingToken,
+      second.taskRevision,
+      report,
+    );
+    assert.equal(services.tasks.get(task.id)?.status, "needs_review");
+  });
+
   it("adopts a running assignment instead of dispatching a second worker", async () => {
     const services = createServices();
     const task = services.taskService.create({

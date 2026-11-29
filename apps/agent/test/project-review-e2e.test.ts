@@ -268,6 +268,7 @@ function setup(options: FakeGitHubOptions = {}) {
   let services!: TestServices;
   services = createServices({
     now: () => START,
+    repairRejectedReports: false,
     github: {
       token: "global-token",
       allowedRepos: [REPO],
