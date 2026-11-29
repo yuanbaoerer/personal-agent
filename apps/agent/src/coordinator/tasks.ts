@@ -1140,7 +1140,10 @@ export class TaskService {
 
     const report = parseWorkerReport(answer.text);
     if (report === undefined) {
-      return this.#failAssignment(assignment, "worker report was not valid JSON");
+      const repaired = this.#repairInvalidReport(assignment, this.#now());
+      return (
+        repaired ?? this.#failAssignment(assignment, "worker report was not valid JSON")
+      );
     }
 
     return this.report(assignment.id, assignment.fencingToken, assignment.taskRevision, report);
@@ -1676,6 +1679,55 @@ export class TaskService {
     this.#failForDeadline(task, now);
   }
 
+  /**
+   * A Worker answer that is not one JSON object cannot be verified. Tell the
+   * Worker why and grant one repair round instead of failing on the first
+   * malformed answer.
+   */
+  #repairInvalidReport(
+    assignment: AssignmentRecord,
+    now: Date,
+  ): EffectOutcome | undefined {
+    const task = this.#tasks.get(assignment.taskId);
+    if (
+      task === undefined ||
+      !this.#repairRejectedReports ||
+      this.#repairsFor(task.id, assignment.taskRevision) > 0
+    ) {
+      return undefined;
+    }
+    const nowIso = now.toISOString();
+    const reason = "worker report was not valid JSON";
+    const requeued = this.#store.db.transaction(() => {
+      this.#store.recordAudit({
+        event: "task.repair_requested",
+        subjectType: "task",
+        subjectId: task.id,
+        after: { revision: assignment.taskRevision, reason },
+        traceId: `task:${task.id}`,
+        occurredAt: nowIso,
+      });
+      this.#tasks.markAssignmentExpired(assignment.id, nowIso);
+      return this.#tasks.updateTask(task.id, assignment.taskRevision, {
+        status: "queued",
+        lastError: reason,
+        updatedAt: nowIso,
+      });
+    });
+    if (requeued === undefined) {
+      return { status: "done" };
+    }
+    this.#enqueueDispatch(requeued, nowIso);
+    void this.#wake.wake();
+    this.#reply(
+      task,
+      "status",
+      "上一轮输出不是合法 JSON，已自动补一轮修正。",
+      `repair:${assignment.id}`,
+    );
+    return { status: "done" };
+  }
+
   #failAssignment(assignment: AssignmentRecord, reason: string): EffectOutcome {
     return this.report(assignment.id, assignment.fencingToken, assignment.taskRevision, {
       status: "failed",
@@ -1913,8 +1965,14 @@ function workerPrompt(
     ...(repairReason === undefined
       ? []
       : [
-          `Previous report was rejected by the completion verifier: ${repairReason}`,
-          "Fix exactly that rejection; do not add claims or URLs that no receipt supports.",
+          `Previous report was rejected: ${repairReason}`,
+          ...(repairReason.includes("not valid JSON")
+            ? [
+                "The previous answer was not one JSON object. Return exactly one JSON object with no trailing text or second object.",
+              ]
+            : [
+                "Fix exactly that rejection; do not add claims or URLs that no receipt supports.",
+              ]),
         ]),
     ...(task.mandate.project === undefined
       ? []

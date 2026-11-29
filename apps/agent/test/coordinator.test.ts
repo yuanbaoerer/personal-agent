@@ -799,7 +799,7 @@ describe("task and assignment coordination", () => {
     assert.equal(outcome.status, "done");
     assert.match(
       services.runtime.submissions.at(-1)?.text ?? "",
-      /Previous report was rejected by the completion verifier: no succeeded github\.read action receipt/,
+      /Previous report was rejected: no succeeded github\.read action receipt/,
     );
 
     const second = services.tasks.listActiveAssignments(task.id)[0];
@@ -811,6 +811,37 @@ describe("task and assignment coordination", () => {
       report,
     );
     assert.equal(services.tasks.get(task.id)?.status, "needs_review");
+  });
+
+  it("retries once when the worker answer is not valid JSON", async () => {
+    const services = createServices();
+    const task = services.taskService.create({
+      ownerId: services.owner.id,
+      conversationId: services.conversation.id,
+      sourceKey: "source:invalid-json",
+      goal: "set the lamp",
+      completionCriteria: "lamp set",
+    });
+    services.runtime.defaultAnswer = { status: "answered", text: "not json at all" };
+
+    await services.taskService.handleDispatch({ taskId: task.id });
+    await services.effectDispatcher.drain(20);
+    // The repair dispatch runs immediately; both malformed answers then
+    // exhaust the single repair allowance.
+    assert.equal(services.runtime.submissions.length, 2);
+    assert.match(
+      services.runtime.submissions[1]?.text ?? "",
+      /Previous report was rejected: worker report was not valid JSON/,
+    );
+    assert.match(
+      services.store.listRecentOutbox(10).map((row) => row.text).join("\n"),
+      /自动补一轮/,
+    );
+    assert.equal(services.tasks.get(task.id)?.status, "failed");
+    assert.match(
+      services.store.listRecentOutbox(10).map((row) => row.text).join("\n"),
+      /任务失败：worker report was not valid JSON/,
+    );
   });
 
   it("adopts a running assignment instead of dispatching a second worker", async () => {
