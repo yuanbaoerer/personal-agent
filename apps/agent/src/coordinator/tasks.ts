@@ -1778,6 +1778,36 @@ function workerBrief(task: TaskRecord): string {
   return `Worker for task ${task.id}: ${task.goal}`;
 }
 
+function provenGithubUrls(
+  priorActions: readonly { evidence?: Record<string, unknown> }[],
+): string[] {
+  const urls = new Set<string>();
+  const visit = (value: unknown, key?: string): void => {
+    if (
+      (key === "source" ||
+        key === "url" ||
+        key === "htmlUrl" ||
+        key === "html_url" ||
+        key === "detailsUrl" ||
+        key === "downloadUrl") &&
+      typeof value === "string" &&
+      /^https:\/\/github\.com\//i.test(value)
+    ) {
+      urls.add(value);
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item);
+      return;
+    }
+    if (typeof value === "object" && value !== null) {
+      for (const [childKey, item] of Object.entries(value)) visit(item, childKey);
+    }
+  };
+  for (const action of priorActions) visit(action.evidence);
+  return [...urls].slice(0, 12);
+}
+
 function workerPrompt(
   task: TaskRecord,
   inputs: readonly TaskInputRecord[],
@@ -1905,6 +1935,15 @@ function workerPrompt(
       '{"kind":"github_typed","repo":"owner/name","projectKey":"key","operation":"checks","revision":"<40-hex>","target":"ci","field":"conclusion","value":"success"}]}',
       "Stale PR file receipts and truncated trees cannot support absence or completion claims.",
     );
+  }
+  if (task.mandate.tools.includes("github.read")) {
+    const proven = provenGithubUrls(priorActions);
+    if (proven.length > 0) {
+      lines.push(
+        "Verified receipt URLs you may cite in report evidence (copy verbatim; a URL quoted inside an issue or file body is not a receipt):",
+        ...proven.map((url) => `- ${url}`),
+      );
+    }
   }
   if (skills.length > 0) {
     lines.push(
@@ -2050,7 +2089,7 @@ function parseStateClaims(value: unknown): StateClaim[] | undefined {
 }
 
 const GITHUB_CLAIM_FIELDS: Record<GithubItemClaim["operation"], readonly string[]> = {
-  issues: ["state", "title", "author", "url"],
+  issues: ["state", "title", "author", "url", "updatedAt", "isPullRequest"],
   pulls: ["state", "title", "author", "url", "merged", "draft"],
   commits: ["date", "message", "author", "url"],
 };
@@ -2061,7 +2100,7 @@ const GITHUB_TYPED_CLAIM_FIELDS: Record<
 > = {
   file: ["exists", "sha", "type", "contentIncludes"],
   tree: ["exists", "sha", "type"],
-  pull_files: ["status", "changes"],
+  pull_files: ["status", "changes", "additions", "deletions"],
   checks: ["status", "conclusion"],
 };
 
@@ -2076,7 +2115,7 @@ function parseGithubClaims(value: unknown): GithubClaim[] | undefined {
     }
     const record = item as Record<string, unknown>;
     if (record.kind === "github_typed") {
-      const repo = record.repo;
+      const repo = typeof record.repo === "string" ? record.repo : "";
       const projectKey = record.projectKey;
       const operation = record.operation;
       const revision = record.revision;
@@ -2084,8 +2123,7 @@ function parseGithubClaims(value: unknown): GithubClaim[] | undefined {
       const field = record.field;
       const claimValue = record.value;
       if (
-        typeof repo !== "string" ||
-        !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) ||
+        (repo !== "" && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) ||
         typeof projectKey !== "string" ||
         !/^[a-z][a-z0-9._-]{0,63}$/.test(projectKey) ||
         (operation !== "file" &&
@@ -2120,7 +2158,13 @@ function parseGithubClaims(value: unknown): GithubClaim[] | undefined {
       continue;
     }
     const repo = record.repo;
-    const operation = record.operation;
+    const rawOperation = record.operation;
+    const operation =
+      rawOperation === "issue"
+        ? "issues"
+        : rawOperation === "pull"
+          ? "pulls"
+          : rawOperation;
     const key = record.item;
     const field = record.field;
     const claimValue = record.value;
@@ -2165,6 +2209,41 @@ function reportFindings(
   };
 }
 
+/**
+ * Models sometimes put raw line breaks inside JSON strings. Strict JSON
+ * rejects them, so escape control characters while inside a string literal
+ * and leave the rest of the document untouched.
+ */
+function escapeRawControlsInStrings(text: string): string {
+  let inString = false;
+  let escaped = false;
+  let out = "";
+  for (const ch of text) {
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      } else if (ch === "\n") {
+        out += "\\n";
+        continue;
+      } else if (ch === "\r") {
+        out += "\\r";
+        continue;
+      } else if (ch === "\t") {
+        out += "\\t";
+        continue;
+      }
+    } else if (ch === '"') {
+      inString = true;
+    }
+    out += ch;
+  }
+  return out;
+}
+
 export function parseWorkerReport(text: string): WorkerReport | undefined {
   const toolCalls = parseToolCallBlocks(text);
   const start = text.indexOf("{");
@@ -2177,7 +2256,11 @@ export function parseWorkerReport(text: string): WorkerReport | undefined {
   try {
     value = JSON.parse(text.slice(start, end + 1));
   } catch {
-    return toolCalls === undefined ? undefined : toolCallReport(text, toolCalls);
+    try {
+      value = JSON.parse(escapeRawControlsInStrings(text.slice(start, end + 1)));
+    } catch {
+      return toolCalls === undefined ? undefined : toolCallReport(text, toolCalls);
+    }
   }
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return toolCalls === undefined ? undefined : toolCallReport(text, toolCalls);

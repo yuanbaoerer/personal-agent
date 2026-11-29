@@ -717,6 +717,48 @@ describe("task and assignment coordination", () => {
     assert.ok(services.runtime.submissions[0]?.text.includes("the living room"));
   });
 
+  it("lists receipt URLs the Worker may cite", async () => {
+    const sha = "a".repeat(40);
+    const source = `https://github.com/owner/repo/blob/${sha}/docs/21.md`;
+    const services = createServices({
+      github: { token: "token", allowedRepos: ["owner/repo"] },
+    });
+    const task = services.taskService.create({
+      ownerId: services.owner.id,
+      conversationId: services.conversation.id,
+      sourceKey: "source:proven-urls",
+      goal: "inspect the repo",
+      completionCriteria: "report",
+      mandate: { resources: ["chat", "github"], tools: ["github.read"] },
+    });
+    const { action } = services.actions.insert({
+      ownerId: services.owner.id,
+      conversationId: services.conversation.id,
+      taskId: task.id,
+      taskRevision: task.revision,
+      fencingToken: 1,
+      tool: "github.read",
+      args: { operation: "file", repo: "owner/repo", sha, path: "docs/21.md" },
+      argsHash: "hash",
+      expiresAt: "2099-01-01T00:10:00.000Z",
+      nonce: "nonce-proven",
+      createdAt: new Date().toISOString(),
+    });
+    services.store.db.run(
+      "UPDATE pa_actions SET status = 'succeeded', evidence_json = ?, external_ref = ? WHERE id = ?",
+      JSON.stringify({ operation: "file", repo: "owner/repo", commitSha: sha, source }),
+      source,
+      action.id,
+    );
+
+    const outcome = await services.taskService.handleDispatch({ taskId: task.id });
+
+    assert.equal(outcome.status, "done");
+    const text = services.runtime.submissions[0]?.text ?? "";
+    assert.match(text, /Verified receipt URLs/);
+    assert.ok(text.includes(source));
+  });
+
   it("adopts a running assignment instead of dispatching a second worker", async () => {
     const services = createServices();
     const task = services.taskService.create({

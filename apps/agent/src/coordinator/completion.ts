@@ -382,7 +382,8 @@ function validateGithubClaim(
       typeof candidate.args.repo === "string" &&
       candidate.args.repo.toLowerCase() === claim.repo &&
       (candidate.args.operation === claim.operation ||
-        (claim.operation === "pulls" && candidate.args.operation === "pull")),
+        (claim.operation === "pulls" && candidate.args.operation === "pull") ||
+        (claim.operation === "issues" && candidate.args.operation === "issue")),
   );
   if (candidates.length === 0) {
     return `github_action_missing:${claim.repo}:${claim.operation}`;
@@ -393,7 +394,7 @@ function validateGithubClaim(
     const evidence = action.evidence;
     const items = Array.isArray(evidence?.items)
       ? evidence.items
-      : claim.operation === "pulls" &&
+      : (claim.operation === "pulls" || claim.operation === "issues") &&
           typeof evidence?.item === "object" &&
           evidence.item !== null &&
           !Array.isArray(evidence.item)
@@ -444,7 +445,7 @@ function validateGithubTypedClaim(
     (action) =>
       action.args.operation === claim.operation &&
       typeof action.args.repo === "string" &&
-      action.args.repo.toLowerCase() === claim.repo &&
+      (claim.repo === "" || action.args.repo.toLowerCase() === claim.repo) &&
       action.args.projectKey === claim.projectKey,
   );
   if (candidates.length === 0) {

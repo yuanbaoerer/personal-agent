@@ -452,7 +452,17 @@ export type GithubItemClaim = {
   operation: "issues" | "pulls" | "commits";
   /** Issue/PR number or commit SHA, as a string. */
   item: string;
-  field: "state" | "title" | "message" | "author" | "url" | "merged" | "draft" | "date";
+  field:
+    | "state"
+    | "title"
+    | "message"
+    | "author"
+    | "url"
+    | "merged"
+    | "draft"
+    | "date"
+    | "updatedAt"
+    | "isPullRequest";
   value: string | number | boolean;
 };
 
@@ -475,6 +485,8 @@ export type GithubTypedClaim = {
     | "status"
     | "conclusion"
     | "changes"
+    | "additions"
+    | "deletions"
     | "contentIncludes";
   value: string | number | boolean;
 };

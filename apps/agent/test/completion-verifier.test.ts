@@ -298,6 +298,19 @@ describe("TaskCompletionVerifier", () => {
     assert.deepEqual(report?.unverifiedClaims, ["freshness unknown"]);
   });
 
+  it("parses a report whose summary contains literal newlines", () => {
+    const text =
+      '{"status":"ready","summary":"第一行\n第二行","evidence":[{"kind":"github","value":"https://github.com/owner/repo"}]}';
+    const report = parseWorkerReport(text);
+    assert.equal(report?.status, "ready");
+    assert.equal(report?.summary, "第一行\n第二行");
+  });
+
+  it("still rejects a report that is not an object", () => {
+    assert.equal(parseWorkerReport('{"status":'), undefined);
+    assert.equal(parseWorkerReport("no json here"), undefined);
+  });
+
   it("parses only well-formed structured state claims", () => {
     const hash = "a".repeat(64);
     const report = parseWorkerReport(
@@ -330,6 +343,76 @@ describe("TaskCompletionVerifier", () => {
         dueAt: "2026-01-01T01:00:00.000Z",
       },
     ]);
+  });
+
+  it("normalizes single-issue read claims to the issue list operation", () => {
+    const report = parseWorkerReport(
+      JSON.stringify({
+        status: "ready",
+        summary: "ok",
+        evidence: [
+          { kind: "github", value: "https://github.com/owner/repo/issues/92" },
+        ],
+        githubClaims: [
+          { kind: "github_item", repo: "owner/repo", operation: "issue", item: 92, field: "state", value: "open" },
+          { kind: "github_item", repo: "owner/repo", operation: "issue", item: 92, field: "isPullRequest", value: false },
+          { kind: "github_typed", projectKey: "k", operation: "pull_files", revision: "a".repeat(40), target: "README.md", field: "additions", value: 4 },
+        ],
+      }),
+    );
+    assert.deepEqual(
+      report?.githubClaims?.map((claim) => [claim.operation, claim.field]),
+      [
+        ["issues", "state"],
+        ["issues", "isPullRequest"],
+        ["pull_files", "additions"],
+      ],
+    );
+  });
+
+  it("accepts an issue claim against a single-issue read receipt", () => {
+    const services = setup();
+    const task = createTask(services, {
+      criteria:
+        '{"verifier":"github-read","repo":"owner/repo","requiredEvidenceKinds":["github"],"requireStructuredClaims":true}',
+    });
+    const assignment = claim(services);
+    insertSucceededGithubCustom(
+      services,
+      task.id,
+      assignment,
+      { operation: "issue", repo: "owner/repo", number: 92 },
+      {
+        operation: "issue",
+        repo: "owner/repo",
+        source: "https://github.com/owner/repo/issues/92",
+        item: {
+          number: 92,
+          title: "plan",
+          state: "open",
+          author: "owner",
+          isPullRequest: false,
+          updatedAt: "2026-01-01T00:00:00Z",
+          url: "https://github.com/owner/repo/issues/92",
+        },
+      },
+    );
+    services.taskService.report(
+      assignment.assignment.id,
+      assignment.assignment.fencingToken,
+      assignment.assignment.taskRevision,
+      {
+        ...ready("issue checked", [
+          { kind: "github", value: "https://github.com/owner/repo/issues/92" },
+        ]),
+        githubClaims: [
+          { kind: "github_item", repo: "owner/repo", operation: "issues", item: "92", field: "state", value: "open" },
+          { kind: "github_item", repo: "owner/repo", operation: "issues", item: "92", field: "isPullRequest", value: false },
+        ],
+      },
+    );
+    const current = services.tasks.get(task.id);
+    assert.equal(current?.status, "succeeded", current?.verification?.reason ?? "expected success");
   });
 
   it("accepts a source URL followed by CJK punctuation", () => {
