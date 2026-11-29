@@ -4,6 +4,7 @@ All notable changes are recorded here. This project does not yet have a stable r
 
 ## Unreleased
 
+- Recorded the nine real runs of the inspection-report loop and the report-contract failures that blocked delivery, including the remaining recommendation to compose the Feishu message deterministically from receipts: [2026-11-29 record](docs/acceptance/2026-11-29-inspection-loop-format-failures.md).
 - Worker reports with raw line breaks inside JSON strings now parse: control characters are escaped only inside string literals, and a report that is still not an object is rejected as before.
 - GitHub item claims accept the single-issue and single-pull read aliases, and typed claims no longer need a repo when the projectKey binds one. Claim fields cover `updatedAt`, `isPullRequest`, `additions` and `deletions` from the receipts.
 - The Worker prompt lists the exact receipt URLs it may cite in evidence, so links quoted inside an issue or file body are not mistaken for evidence. 684 deterministic tests pass.
