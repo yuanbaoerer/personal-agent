@@ -90,6 +90,7 @@ export function createServices(options: {
   assignmentLeaseMs?: number;
   assignmentMaxLifetimeMs?: number;
   maxTaskAttempts?: number;
+  repairRejectedReports?: boolean;
   actionTtlMs?: number;
   model?: StaticRouterModel;
   /** Scripted/capture model that is not the StaticRouterModel facade. */
@@ -196,6 +197,7 @@ export function createServices(options: {
     assignmentLeaseMs: options.assignmentLeaseMs,
     assignmentMaxLifetimeMs: options.assignmentMaxLifetimeMs,
     maxTaskAttempts: options.maxTaskAttempts,
+    repairRejectedReports: options.repairRejectedReports,
     memories,
     state,
     extensions: catalog,

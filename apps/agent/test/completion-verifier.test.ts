@@ -14,6 +14,7 @@ const START = new Date("2026-01-01T00:00:00.000Z");
 function setup() {
   return createServices({
     now: () => START,
+    repairRejectedReports: false,
     github: {
       token: "secret",
       allowedRepos: ["owner/repo", "other/repo"],
@@ -298,6 +299,19 @@ describe("TaskCompletionVerifier", () => {
     assert.deepEqual(report?.unverifiedClaims, ["freshness unknown"]);
   });
 
+  it("parses a report whose summary contains literal newlines", () => {
+    const text =
+      '{"status":"ready","summary":"第一行\n第二行","evidence":[{"kind":"github","value":"https://github.com/owner/repo"}]}';
+    const report = parseWorkerReport(text);
+    assert.equal(report?.status, "ready");
+    assert.equal(report?.summary, "第一行\n第二行");
+  });
+
+  it("still rejects a report that is not an object", () => {
+    assert.equal(parseWorkerReport('{"status":'), undefined);
+    assert.equal(parseWorkerReport("no json here"), undefined);
+  });
+
   it("parses only well-formed structured state claims", () => {
     const hash = "a".repeat(64);
     const report = parseWorkerReport(
@@ -332,6 +346,76 @@ describe("TaskCompletionVerifier", () => {
     ]);
   });
 
+  it("normalizes single-issue read claims to the issue list operation", () => {
+    const report = parseWorkerReport(
+      JSON.stringify({
+        status: "ready",
+        summary: "ok",
+        evidence: [
+          { kind: "github", value: "https://github.com/owner/repo/issues/92" },
+        ],
+        githubClaims: [
+          { kind: "github_item", repo: "owner/repo", operation: "issue", item: 92, field: "state", value: "open" },
+          { kind: "github_item", repo: "owner/repo", operation: "issue", item: 92, field: "isPullRequest", value: false },
+          { kind: "github_typed", projectKey: "k", operation: "pull_files", revision: "a".repeat(40), target: "README.md", field: "additions", value: 4 },
+        ],
+      }),
+    );
+    assert.deepEqual(
+      report?.githubClaims?.map((claim) => [claim.operation, claim.field]),
+      [
+        ["issues", "state"],
+        ["issues", "isPullRequest"],
+        ["pull_files", "additions"],
+      ],
+    );
+  });
+
+  it("accepts an issue claim against a single-issue read receipt", () => {
+    const services = setup();
+    const task = createTask(services, {
+      criteria:
+        '{"verifier":"github-read","repo":"owner/repo","requiredEvidenceKinds":["github"],"requireStructuredClaims":true}',
+    });
+    const assignment = claim(services);
+    insertSucceededGithubCustom(
+      services,
+      task.id,
+      assignment,
+      { operation: "issue", repo: "owner/repo", number: 92 },
+      {
+        operation: "issue",
+        repo: "owner/repo",
+        source: "https://github.com/owner/repo/issues/92",
+        item: {
+          number: 92,
+          title: "plan",
+          state: "open",
+          author: "owner",
+          isPullRequest: false,
+          updatedAt: "2026-01-01T00:00:00Z",
+          url: "https://github.com/owner/repo/issues/92",
+        },
+      },
+    );
+    services.taskService.report(
+      assignment.assignment.id,
+      assignment.assignment.fencingToken,
+      assignment.assignment.taskRevision,
+      {
+        ...ready("issue checked", [
+          { kind: "github", value: "https://github.com/owner/repo/issues/92" },
+        ]),
+        githubClaims: [
+          { kind: "github_item", repo: "owner/repo", operation: "issues", item: "92", field: "state", value: "open" },
+          { kind: "github_item", repo: "owner/repo", operation: "issues", item: "92", field: "isPullRequest", value: false },
+        ],
+      },
+    );
+    const current = services.tasks.get(task.id);
+    assert.equal(current?.status, "succeeded", current?.verification?.reason ?? "expected success");
+  });
+
   it("accepts a source URL followed by CJK punctuation", () => {
     const services = setup();
     const task = createTask(services);
@@ -351,6 +435,112 @@ describe("TaskCompletionVerifier", () => {
     const current = services.tasks.get(task.id);
     assert.equal(current?.status, "succeeded");
     assert.equal(current?.verification?.verdict, "succeeded");
+  });
+
+  it("accepts the canonical listing page of a successful list read", () => {
+    const services = setup();
+    const task = createTask(services);
+    const assignment = claim(services);
+    const sha = "a".repeat(40);
+    const source = `https://github.com/owner/repo/blob/${sha}/docs/21.md`;
+    insertSucceededGithubCustom(
+      services,
+      task.id,
+      assignment,
+      { operation: "file", projectKey: "personal-agent", repo: "owner/repo", sha, path: "docs/21.md" },
+      { operation: "file", repo: "owner/repo", projectKey: "personal-agent", repositoryId: 101, commitSha: sha, source },
+    );
+    insertSucceededGithubList(services, task.id, assignment, "pulls", []);
+    services.taskService.report(
+      assignment.assignment.id,
+      assignment.assignment.fencingToken,
+      assignment.assignment.taskRevision,
+      ready("no open pull requests", [
+        { kind: "github", value: source },
+        { kind: "github", value: "https://github.com/owner/repo/pulls" },
+      ]),
+    );
+    const current = services.tasks.get(task.id);
+    assert.equal(current?.status, "succeeded", current?.verification?.reason ?? "expected success");
+    assert.equal(current?.verification?.verdict, "succeeded");
+  });
+
+  it("names a cited URL that no receipt backs", () => {
+    const services = setup();
+    const task = createTask(services);
+    const assignment = claim(services);
+    insertSucceededAction(services, task.id, assignment);
+    const invented = `https://github.com/owner/repo/blob/${"b".repeat(40)}/invented.md`;
+    services.taskService.report(
+      assignment.assignment.id,
+      assignment.assignment.fencingToken,
+      assignment.assignment.taskRevision,
+      ready("repo checked", [
+        { kind: "github", value: "https://github.com/owner/repo" },
+        { kind: "github", value: invented },
+      ]),
+    );
+    const current = services.tasks.get(task.id);
+    assert.equal(current?.status, "needs_review");
+    assert.ok(
+      current?.verification?.reason.includes(invented),
+      current?.verification?.reason ?? "expected a verifier reason",
+    );
+  });
+
+  it("accepts boolean claims written as strings", () => {
+    const services = setup();
+    const task = createTask(services, {
+      criteria:
+        '{"verifier":"github-read","repo":"owner/repo","requiredEvidenceKinds":["github"],"requireStructuredClaims":true}',
+    });
+    const assignment = claim(services);
+    insertSucceededGithubPull(services, task.id, assignment, 140, false);
+    services.taskService.report(
+      assignment.assignment.id,
+      assignment.assignment.fencingToken,
+      assignment.assignment.taskRevision,
+      {
+        ...ready("pull checked", [
+          { kind: "github", value: "https://github.com/owner/repo/pull/140" },
+        ]),
+        githubClaims: [
+          { kind: "github_item", repo: "owner/repo", operation: "pulls", item: "140", field: "draft", value: "false" },
+          { kind: "github_item", repo: "owner/repo", operation: "pulls", item: "140", field: "merged", value: "false" },
+        ],
+      },
+    );
+    const current = services.tasks.get(task.id);
+    assert.equal(current?.status, "succeeded", current?.verification?.reason ?? "expected success");
+  });
+
+  it("still rejects a boolean claim that contradicts the receipt", () => {
+    const services = setup();
+    const task = createTask(services, {
+      criteria:
+        '{"verifier":"github-read","repo":"owner/repo","requiredEvidenceKinds":["github"],"requireStructuredClaims":true}',
+    });
+    const assignment = claim(services);
+    insertSucceededGithubPull(services, task.id, assignment, 140, false);
+    services.taskService.report(
+      assignment.assignment.id,
+      assignment.assignment.fencingToken,
+      assignment.assignment.taskRevision,
+      {
+        ...ready("pull checked", [
+          { kind: "github", value: "https://github.com/owner/repo/pull/140" },
+        ]),
+        githubClaims: [
+          { kind: "github_item", repo: "owner/repo", operation: "pulls", item: "140", field: "merged", value: "true" },
+        ],
+      },
+    );
+    const current = services.tasks.get(task.id);
+    assert.equal(current?.status, "needs_review");
+    assert.match(
+      current?.verification?.missing.join(",") ?? "",
+      /github_field_mismatch:pulls:140:merged/,
+    );
   });
 
   it("marks a GitHub claim without an executor receipt as needs_review", () => {
@@ -582,7 +772,7 @@ describe("TaskCompletionVerifier", () => {
     assert.equal(mismatched.tasks.get(second.id)?.status, "needs_review");
     assert.match(
       mismatched.tasks.get(second.id)?.verification?.missing.join(",") ?? "",
-      /verified GitHub source/,
+      /receipt-backed URL instead of https:\/\/github\.com\/other\/repo/,
     );
     assert.equal(
       mismatched.tasks.get(second.id)?.verification?.externalFactsVerified,
@@ -648,7 +838,7 @@ describe("TaskCompletionVerifier", () => {
     assert.equal(services.tasks.get(task.id)?.status, "needs_review");
     assert.match(
       services.tasks.get(task.id)?.verification?.missing.join(",") ?? "",
-      /verified GitHub source/,
+      /receipt-backed URL instead of.*issues\/999/,
     );
   });
 

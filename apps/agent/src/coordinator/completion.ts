@@ -233,6 +233,16 @@ function allowedActionUrls(actions: readonly ActionRecord[]): Set<string> {
       collectUrlField(action.externalRef, urls);
     }
     collectEvidenceUrls(action.evidence, urls);
+    // A successful list read backs the canonical listing page even though the
+    // receipt itself only carries the repository root as its source.
+    const operation = action.args.operation;
+    const repo = action.args.repo;
+    if (
+      typeof repo === "string" &&
+      (operation === "issues" || operation === "pulls" || operation === "commits")
+    ) {
+      collectUrlField(`https://github.com/${repo}/${operation}`, urls);
+    }
   }
   return urls;
 }
@@ -241,24 +251,26 @@ function reportHasVerifiedGithubSource(
   report: WorkerReport,
   repo: string,
   allowed: ReadonlySet<string>,
-): boolean {
+): { ok: boolean; cited: number; rejected: string[] } {
   const prefix = `https://github.com/${repo.toLowerCase()}`;
   let cited = 0;
+  const rejected: string[] = [];
   for (const item of report.evidence) {
     for (const match of item.value.matchAll(
       /https:\/\/github\.com\/[^\s"'<>\])，。；：、！？【】（）《》〈〉「」』]+/gi,
     )) {
-      const url = normalizeGithubUrl(match[0].replace(/[.,;:]+$/, ""));
+      const raw = match[0].replace(/[.,;:]+$/, "");
+      const url = normalizeGithubUrl(raw);
       if (url === undefined) {
         continue;
       }
       cited += 1;
       if (!(url === prefix || url.startsWith(`${prefix}/`)) || !allowed.has(url)) {
-        return false;
+        rejected.push(raw);
       }
     }
   }
-  return cited > 0;
+  return { ok: cited > 0 && rejected.length === 0, cited, rejected };
 }
 
 /**
@@ -335,6 +347,29 @@ function findSnapshotItem(
   return prefixed.length === 1 ? prefixed[0] : undefined;
 }
 
+function claimValueMatches(
+  actual: unknown,
+  claimed: string | number | boolean,
+): boolean {
+  if (actual === claimed) {
+    return true;
+  }
+  if (typeof actual === "boolean") {
+    return claimed === "true" ? actual : claimed === "false" ? !actual : false;
+  }
+  if (
+    typeof actual === "number" &&
+    typeof claimed === "string" &&
+    claimed.trim() !== ""
+  ) {
+    return Number.isFinite(Number(claimed)) && actual === Number(claimed);
+  }
+  if (typeof actual === "string" && typeof claimed === "number") {
+    return actual === String(claimed);
+  }
+  return false;
+}
+
 function validateGithubClaim(
   claim: GithubClaim,
   actions: readonly ActionRecord[],
@@ -347,7 +382,8 @@ function validateGithubClaim(
       typeof candidate.args.repo === "string" &&
       candidate.args.repo.toLowerCase() === claim.repo &&
       (candidate.args.operation === claim.operation ||
-        (claim.operation === "pulls" && candidate.args.operation === "pull")),
+        (claim.operation === "pulls" && candidate.args.operation === "pull") ||
+        (claim.operation === "issues" && candidate.args.operation === "issue")),
   );
   if (candidates.length === 0) {
     return `github_action_missing:${claim.repo}:${claim.operation}`;
@@ -358,7 +394,7 @@ function validateGithubClaim(
     const evidence = action.evidence;
     const items = Array.isArray(evidence?.items)
       ? evidence.items
-      : claim.operation === "pulls" &&
+      : (claim.operation === "pulls" || claim.operation === "issues") &&
           typeof evidence?.item === "object" &&
           evidence.item !== null &&
           !Array.isArray(evidence.item)
@@ -386,7 +422,7 @@ function validateGithubClaim(
       found = true;
       if (Object.hasOwn(item, claim.field)) {
         fieldSeen = true;
-        if (item[claim.field] === claim.value) {
+        if (claimValueMatches(item[claim.field], claim.value)) {
           return undefined;
         }
       }
@@ -409,7 +445,7 @@ function validateGithubTypedClaim(
     (action) =>
       action.args.operation === claim.operation &&
       typeof action.args.repo === "string" &&
-      action.args.repo.toLowerCase() === claim.repo &&
+      (claim.repo === "" || action.args.repo.toLowerCase() === claim.repo) &&
       action.args.projectKey === claim.projectKey,
   );
   if (candidates.length === 0) {
@@ -477,7 +513,7 @@ function matchTypedClaim(
     }
     if (claim.field === "exists") {
       const exists = item.type === "file" || item.type === "symlink";
-      return exists === claim.value
+      return claimValueMatches(exists, claim.value)
         ? undefined
         : `github_typed_field_mismatch:file:${claim.target}:exists`;
     }
@@ -496,7 +532,7 @@ function matchTypedClaim(
     if (actual === undefined) {
       return `github_typed_field_missing:file:${claim.target}:${claim.field}`;
     }
-    return actual === claim.value
+    return claimValueMatches(actual, claim.value)
       ? undefined
       : `github_typed_field_mismatch:file:${claim.target}:${claim.field}`;
   }
@@ -534,7 +570,7 @@ function matchTypedClaim(
     if (actual === undefined) {
       return `github_typed_field_missing:tree:${claim.target}:${claim.field}`;
     }
-    return actual === claim.value
+    return claimValueMatches(actual, claim.value)
       ? undefined
       : `github_typed_field_mismatch:tree:${claim.target}:${claim.field}`;
   }
@@ -547,7 +583,7 @@ function matchTypedClaim(
     if (actual === undefined) {
       return `github_typed_field_missing:pull_files:${claim.target}:${claim.field}`;
     }
-    return actual === claim.value
+    return claimValueMatches(actual, claim.value)
       ? undefined
       : `github_typed_field_mismatch:pull_files:${claim.target}:${claim.field}`;
   }
@@ -568,7 +604,7 @@ function matchTypedClaim(
   if (actual === undefined) {
     return `github_typed_field_missing:checks:${claim.target}:${claim.field}`;
   }
-  return actual === claim.value
+  return claimValueMatches(actual, claim.value)
     ? undefined
     : `github_typed_field_mismatch:checks:${claim.target}:${claim.field}`;
 }
@@ -1145,14 +1181,22 @@ export class TaskCompletionVerifier {
 
     const sourceRepo = expectedRepo;
     const allowed = allowedActionUrls(accepted);
-    if (!reportHasVerifiedGithubSource(report, sourceRepo, allowed)) {
+    const sourceCheck = reportHasVerifiedGithubSource(report, sourceRepo, allowed);
+    if (!sourceCheck.ok) {
+      const rejectedUrl = sourceCheck.rejected[0];
       return this.#verdict(
         "github-read",
         "needs_review",
-        "report has no source URL from the verified GitHub read",
+        rejectedUrl === undefined
+          ? "report has no source URL from the verified GitHub read"
+          : `report cites a URL with no matching receipt: ${rejectedUrl}`,
         {
           checked: [...structural.checked, "github_action_receipt", "github_source_url"],
-          missing: [`verified GitHub source URL in report evidence`],
+          missing: [
+            rejectedUrl === undefined
+              ? "verified GitHub source URL in report evidence"
+              : `receipt-backed URL instead of ${rejectedUrl}`,
+          ],
           evidenceRefs: accepted
             .map((action) => action.externalRef ?? `action:${action.id}`)
             .filter((value): value is string => typeof value === "string"),

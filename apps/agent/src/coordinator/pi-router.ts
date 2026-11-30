@@ -238,6 +238,7 @@ export function routerPrompt(
     "- If a request combines independent mutations or a mutation plus a query, do not execute a partial plan: reply and ask the owner to split it.",
     "- Task references must come from the real owner-scoped task list below or the current conversation. If several tasks match, the program will ask; do not guess.",
     "- For 继续处理/接着做/先停一下/刚才那个引用, use supplement_task, cancel_task, or revise_task with taskRef; never create a duplicate task just to continue prior work.",
+    "- An explicit imperative request that repeats an earlier one may create_task or supplement_task when the earlier task is already terminal (succeeded, failed, needs_review or cancelled) and nothing matching is running or queued. That is a fresh attempt, not a duplicate; do not ask the owner to confirm a retry.",
     "- Use revise_task only when the owner explicitly asks to change an existing task's goal, completion criteria, mandate, or priority.",
     "- Use save_memory only when the owner explicitly asks you to remember something; use forget_memory only when the owner explicitly asks to forget it. Both require confirmation.",
     "- Set save_memory/forget_memory/task mandate project only when the owner explicitly names a project (or uses --project=name); otherwise omit it. Project memories must not be mixed.",
@@ -247,6 +248,7 @@ export function routerPrompt(
       ? [
           "- For read-only GitHub requests, set mandate.resources to include \"github\" and mandate.tools to [\"github.read\"]; do not promise write access.",
           "- For github.read tasks, completionCriteria must be JSON with repo set to the exact owner/name requested (for example {\"repo\":\"owner/name\",\"requiredEvidenceKinds\":[\"github\"]}); never omit repo.",
+          "- Never copy previously fetched GitHub facts, SHAs or URLs into a new task goal as if they were current receipts. State what must be checked; the Worker must obtain its own receipts.",
           "- For 项目评估/审查/对照规划 requests, resolve the owner's project mention against the real bindings below. If exactly one projectKey or repository full name is named, create_task with mandate.project=<projectKey>, tools [\"github.read\"], and state that only evidence-backed findings and drafts will be produced. Never ask for owner/name when the binding already determines it. Do not guess a different repository. Never claim tests or CI passed without a receipt.",
         ]
       : [

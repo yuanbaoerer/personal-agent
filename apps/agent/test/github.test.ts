@@ -869,6 +869,26 @@ describe("read-only GitHub connector", () => {
     assert.equal(fetched, 1);
   });
 
+  it("canonicalizes inspection proposals against the mandated project before approval", () => {
+    const tool = new GitHubReadTool({ allowedRepos: ["owner/repo"], resolveProject });
+    const context = { ownerId: "owner-1", project: "personal-agent" };
+    const projectKey = "personal-agent";
+    const bound = { projectKey, repo: "owner/repo", repositoryId: 101 };
+    assert.deepEqual(tool.canonicalize({
+      projectKey, operation: "ref", ref: { ref: "heads/main" },
+    }, context), { ...bound, operation: "ref", ref: "heads/main" });
+    for (const operation of ["issues", "pulls"]) {
+      assert.deepEqual(tool.canonicalize({
+        projectKey, operation, state: "all", limit: 20,
+      }, context), { ...bound, operation, limit: 20 });
+      assert.throws(() => tool.canonicalize({ operation, projectKey }), ToolRejectedError);
+      assert.throws(() => tool.canonicalize({ operation, projectKey: "other" }, context), ToolRejectedError);
+    }
+    assert.throws(() => tool.canonicalize({
+      projectKey, operation: "ref", ref: { ref: "heads/../main" },
+    }, context), ToolRejectedError);
+  });
+
   it("binds legacy reads in a project-scoped task to the binding repo and credential", async () => {
     const credentials = new CredentialBroker(() => new Date());
     credentials.register("github:project", {

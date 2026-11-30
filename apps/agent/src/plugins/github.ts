@@ -48,9 +48,17 @@ const GITHUB_MANIFEST = parsePluginManifest({
         "projectKey, operation, revision (commit or observed PR head SHA), target " +
         "(path, filename or check name), field and value. " +
         "Claims are checked against the matching receipt; omit unverifiable free text. " +
-        "Typed args: ref {ref:heads/main}; file {sha,path}; tree {sha,recursive}; checks {sha}; " +
-        "pull_files {number}; issue {number}; limit is 1..20. " +
-        "Typed ref/tree/file/issue/pull_files/checks require projectKey; the active owner ProjectBinding resolves the repository and must agree with any repo supplied.",
+        "In report evidence use kind=github and cite only a receipt's source or item url " +
+        "(a successful issues/pulls/commits read also backs the repository listing page); " +
+        "any unbacked URL makes the report unverifiable. " +
+        "Completion criteria set requireStructuredClaims: a ready report with zero githubClaims is rejected. " +
+        "Add one claim per stated GitHub fact (issue/PR state, merged, file exists at a revision, check conclusion) " +
+        "using the exact item, revision and value from the receipt. Keep the receipt's JSON type: booleans stay true/false, not strings. " +
+        'Example args: {"operation":"ref","projectKey":"<key>","ref":"heads/main"} (ref is a string); ' +
+        '{"operation":"issues","projectKey":"<key>","limit":20} (pulls uses the same fields). ' +
+        "For bound tasks, use the mandated projectKey; the host resolves its repo. Unbound lists require repo=owner/name. " +
+        "Typed ref/tree/file/issue/pull_files/checks require projectKey. Use sha/path for file, sha/recursive for tree, " +
+        "sha for checks and number for issue/pull_files; limit is 1..20.",
       description: "Read-only GitHub repository, issue, pull request and commit metadata.",
     },
   ],

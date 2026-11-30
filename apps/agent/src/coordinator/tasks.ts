@@ -86,6 +86,8 @@ export interface TaskServiceDeps {
   maxTaskAttempts?: number;
   budget?: BudgetService;
   completionVerifier?: TaskCompletionVerifier;
+  /** Retry once with the verifier reason instead of stopping at needs_review. */
+  repairRejectedReports?: boolean;
   memories?: MemoryRepository;
   state?: StateReadService;
   /** Capability snapshot pinned on each new task revision. */
@@ -152,6 +154,7 @@ export class TaskService {
   readonly #leaseMs: number;
   readonly #maxAssignmentLifetimeMs: number;
   readonly #maxTaskAttempts: number;
+  readonly #repairRejectedReports: boolean;
   readonly #budget?: BudgetService;
   readonly #completion: TaskCompletionVerifier;
   readonly #memories?: MemoryRepository;
@@ -175,6 +178,7 @@ export class TaskService {
     this.#maxAssignmentLifetimeMs =
       deps.assignmentMaxLifetimeMs ?? 10 * 60_000;
     this.#maxTaskAttempts = deps.maxTaskAttempts ?? 3;
+    this.#repairRejectedReports = deps.repairRejectedReports ?? true;
     this.#budget = deps.budget;
     this.#completion =
       deps.completionVerifier ??
@@ -332,17 +336,48 @@ export class TaskService {
     return task.planId !== undefined && task.planStepKey === undefined;
   }
 
-  /**
-   * A read-only project review legitimately needs several tool rounds before
-   * it can report findings. Grant a bounded extra allowance only for that
-   * skill; other tasks keep the configured attempt budget.
-   */
+  /** Keep assignment ordinals monotonic for fencing. Only productive rounds
+   * earn a continuation; each dispatch still passes the model budget gate. */
   #attemptLimit(task: TaskRecord): number {
-    const reviewExtra =
-      task.mandate.skills?.includes("github.project-review") === true ? 3 : 0;
-    return (
-      this.#maxTaskAttempts + reviewExtra + this.#tasks.countInputs(task.id)
+    return this.#maxTaskAttempts + this.#tasks.countInputs(task.id)
+      + this.#actions.countSuccessfulRounds(task.id, task.revision)
+      + this.#repairsFor(task.id, task.revision);
+  }
+
+  /** One verifier-driven repair per revision; a repair is not a failure retry. */
+  #repairsFor(taskId: string, revision: number): number {
+    const rows = this.#store.db.all<{ after_json: string }>(
+      "SELECT after_json FROM pa_audit WHERE event = 'task.repair_requested' AND subject_id = ?",
+      taskId,
     );
+    return rows.filter((row) => {
+      try {
+        return JSON.parse(row.after_json).revision === revision;
+      } catch {
+        return false;
+      }
+    }).length;
+  }
+
+  #repairReason(taskId: string, revision: number): string | undefined {
+    const rows = this.#store.db.all<{ after_json: string }>(
+      "SELECT after_json FROM pa_audit WHERE event = 'task.repair_requested' AND subject_id = ? ORDER BY seq DESC",
+      taskId,
+    );
+    for (const row of rows) {
+      try {
+        const after = JSON.parse(row.after_json) as {
+          revision?: number;
+          reason?: string;
+        };
+        if (after.revision === revision && typeof after.reason === "string") {
+          return after.reason;
+        }
+      } catch {
+        // Ignore an unreadable audit row; the next one may still match.
+      }
+    }
+    return undefined;
   }
 
   #activePluginIds(): string[] {
@@ -966,6 +1001,7 @@ export class TaskService {
           this.#capabilities,
           loadedSkills.skills,
           rejectedSkills,
+          this.#repairReason(claimed.task.id, claimed.task.revision),
         ),
         operationId,
         "app.task",
@@ -1104,7 +1140,10 @@ export class TaskService {
 
     const report = parseWorkerReport(answer.text);
     if (report === undefined) {
-      return this.#failAssignment(assignment, "worker report was not valid JSON");
+      const repaired = this.#repairInvalidReport(assignment, this.#now());
+      return (
+        repaired ?? this.#failAssignment(assignment, "worker report was not valid JSON")
+      );
     }
 
     return this.report(assignment.id, assignment.fencingToken, assignment.taskRevision, report);
@@ -1361,6 +1400,44 @@ export class TaskService {
         const completion = this.#completion.verify(task, report, {
           latestInputAt: latestInput?.createdAt,
         });
+        if (
+          completion.verdict !== "succeeded" &&
+          this.#repairRejectedReports &&
+          this.#repairsFor(task.id, task.revision) === 0
+        ) {
+          const requeued = this.#store.db.transaction(() => {
+            this.#store.recordAudit({
+              event: "task.repair_requested",
+              subjectType: "task",
+              subjectId: task.id,
+              after: {
+                revision: task.revision,
+                verifier: completion.verification.verifier,
+                reason: completion.verification.reason,
+                missing: completion.verification.missing,
+              },
+              traceId: `task:${task.id}`,
+              occurredAt: now,
+            });
+            return this.#tasks.updateTask(task.id, task.revision, {
+              status: "queued",
+              lastError: completion.verification.reason,
+              verification: completion.verification,
+              updatedAt: now,
+            });
+          });
+          if (requeued !== undefined) {
+            this.#enqueueDispatch(requeued, now);
+            void this.#wake.wake();
+            this.#reply(
+              task,
+              "status",
+              `核验未通过，已自动补一轮修正：${completion.verification.reason}`,
+              `repair:${assignment.id}`,
+            );
+          }
+          return { status: "done" };
+        }
         if (completion.verdict === "failed") {
           const updated = this.#tasks.updateTask(task.id, task.revision, {
             status: "failed",
@@ -1603,6 +1680,55 @@ export class TaskService {
     this.#failForDeadline(task, now);
   }
 
+  /**
+   * A Worker answer that is not one JSON object cannot be verified. Tell the
+   * Worker why and grant one repair round instead of failing on the first
+   * malformed answer.
+   */
+  #repairInvalidReport(
+    assignment: AssignmentRecord,
+    now: Date,
+  ): EffectOutcome | undefined {
+    const task = this.#tasks.get(assignment.taskId);
+    if (
+      task === undefined ||
+      !this.#repairRejectedReports ||
+      this.#repairsFor(task.id, assignment.taskRevision) > 0
+    ) {
+      return undefined;
+    }
+    const nowIso = now.toISOString();
+    const reason = "worker report was not valid JSON";
+    const requeued = this.#store.db.transaction(() => {
+      this.#store.recordAudit({
+        event: "task.repair_requested",
+        subjectType: "task",
+        subjectId: task.id,
+        after: { revision: assignment.taskRevision, reason },
+        traceId: `task:${task.id}`,
+        occurredAt: nowIso,
+      });
+      this.#tasks.markAssignmentExpired(assignment.id, nowIso);
+      return this.#tasks.updateTask(task.id, assignment.taskRevision, {
+        status: "queued",
+        lastError: reason,
+        updatedAt: nowIso,
+      });
+    });
+    if (requeued === undefined) {
+      return { status: "done" };
+    }
+    this.#enqueueDispatch(requeued, nowIso);
+    void this.#wake.wake();
+    this.#reply(
+      task,
+      "status",
+      "上一轮输出不是合法 JSON，已自动补一轮修正。",
+      `repair:${assignment.id}`,
+    );
+    return { status: "done" };
+  }
+
   #failAssignment(assignment: AssignmentRecord, reason: string): EffectOutcome {
     return this.report(assignment.id, assignment.fencingToken, assignment.taskRevision, {
       status: "failed",
@@ -1784,6 +1910,36 @@ function workerBrief(task: TaskRecord): string {
   return `Worker for task ${task.id}: ${task.goal}`;
 }
 
+function provenGithubUrls(
+  priorActions: readonly { evidence?: Record<string, unknown> }[],
+): string[] {
+  const urls = new Set<string>();
+  const visit = (value: unknown, key?: string): void => {
+    if (
+      (key === "source" ||
+        key === "url" ||
+        key === "htmlUrl" ||
+        key === "html_url" ||
+        key === "detailsUrl" ||
+        key === "downloadUrl") &&
+      typeof value === "string" &&
+      /^https:\/\/github\.com\//i.test(value)
+    ) {
+      urls.add(value);
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item);
+      return;
+    }
+    if (typeof value === "object" && value !== null) {
+      for (const [childKey, item] of Object.entries(value)) visit(item, childKey);
+    }
+  };
+  for (const action of priorActions) visit(action.evidence);
+  return [...urls].slice(0, 12);
+}
+
 function workerPrompt(
   task: TaskRecord,
   inputs: readonly TaskInputRecord[],
@@ -1792,6 +1948,7 @@ function workerPrompt(
   capabilities?: CapabilityView,
   skills: readonly SkillDocument[] = [],
   rejectedSkills: readonly SkillRejection[] = [],
+  repairReason?: string,
 ): string {
   const lines = [
     "You are a task Worker with a separate context. Work only inside the Mandate.",
@@ -1806,6 +1963,18 @@ function workerPrompt(
     `Goal: ${task.goal}`,
     `Completion criteria: ${task.completionCriteria}`,
     `Mandate: ${JSON.stringify(task.mandate)}`,
+    ...(repairReason === undefined
+      ? []
+      : [
+          `Previous report was rejected: ${repairReason}`,
+          ...(repairReason.includes("not valid JSON")
+            ? [
+                "The previous answer was not one JSON object. Return exactly one JSON object with no trailing text or second object.",
+              ]
+            : [
+                "Fix exactly that rejection; do not add claims or URLs that no receipt supports.",
+              ]),
+        ]),
     ...(task.mandate.project === undefined
       ? []
       : [
@@ -1877,6 +2046,8 @@ function workerPrompt(
       '{"githubClaims":[{"kind":"github_item","repo":"owner/name","operation":"issues","item":"123","field":"state","value":"open"},',
       '{"kind":"github_item","repo":"owner/name","operation":"pulls","item":"45","field":"merged","value":true}]}',
       "Claims are checked against the matching GitHub receipt; omit unverifiable free text.",
+      "In report evidence use kind=github and cite only a receipt's source or item url (a successful issues/pulls/commits read also backs the repository listing page); any unbacked URL makes the report unverifiable.",
+      "Completion criteria set requireStructuredClaims: a ready report with zero githubClaims is rejected. Add one claim per stated GitHub fact using the exact item, revision and value from the receipt.",
     );
   }
   if (task.mandate.skills?.includes("github.project-review") === true) {
@@ -1909,6 +2080,15 @@ function workerPrompt(
       '{"kind":"github_typed","repo":"owner/name","projectKey":"key","operation":"checks","revision":"<40-hex>","target":"ci","field":"conclusion","value":"success"}]}',
       "Stale PR file receipts and truncated trees cannot support absence or completion claims.",
     );
+  }
+  if (task.mandate.tools.includes("github.read")) {
+    const proven = provenGithubUrls(priorActions);
+    if (proven.length > 0) {
+      lines.push(
+        "Verified receipt URLs you may cite in report evidence (copy verbatim; a URL quoted inside an issue or file body is not a receipt):",
+        ...proven.map((url) => `- ${url}`),
+      );
+    }
   }
   if (skills.length > 0) {
     lines.push(
@@ -2054,7 +2234,7 @@ function parseStateClaims(value: unknown): StateClaim[] | undefined {
 }
 
 const GITHUB_CLAIM_FIELDS: Record<GithubItemClaim["operation"], readonly string[]> = {
-  issues: ["state", "title", "author", "url"],
+  issues: ["state", "title", "author", "url", "updatedAt", "isPullRequest"],
   pulls: ["state", "title", "author", "url", "merged", "draft"],
   commits: ["date", "message", "author", "url"],
 };
@@ -2065,7 +2245,7 @@ const GITHUB_TYPED_CLAIM_FIELDS: Record<
 > = {
   file: ["exists", "sha", "type", "contentIncludes"],
   tree: ["exists", "sha", "type"],
-  pull_files: ["status", "changes"],
+  pull_files: ["status", "changes", "additions", "deletions"],
   checks: ["status", "conclusion"],
 };
 
@@ -2080,7 +2260,7 @@ function parseGithubClaims(value: unknown): GithubClaim[] | undefined {
     }
     const record = item as Record<string, unknown>;
     if (record.kind === "github_typed") {
-      const repo = record.repo;
+      const repo = typeof record.repo === "string" ? record.repo : "";
       const projectKey = record.projectKey;
       const operation = record.operation;
       const revision = record.revision;
@@ -2088,8 +2268,7 @@ function parseGithubClaims(value: unknown): GithubClaim[] | undefined {
       const field = record.field;
       const claimValue = record.value;
       if (
-        typeof repo !== "string" ||
-        !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) ||
+        (repo !== "" && !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) ||
         typeof projectKey !== "string" ||
         !/^[a-z][a-z0-9._-]{0,63}$/.test(projectKey) ||
         (operation !== "file" &&
@@ -2124,7 +2303,13 @@ function parseGithubClaims(value: unknown): GithubClaim[] | undefined {
       continue;
     }
     const repo = record.repo;
-    const operation = record.operation;
+    const rawOperation = record.operation;
+    const operation =
+      rawOperation === "issue"
+        ? "issues"
+        : rawOperation === "pull"
+          ? "pulls"
+          : rawOperation;
     const key = record.item;
     const field = record.field;
     const claimValue = record.value;
@@ -2169,6 +2354,41 @@ function reportFindings(
   };
 }
 
+/**
+ * Models sometimes put raw line breaks inside JSON strings. Strict JSON
+ * rejects them, so escape control characters while inside a string literal
+ * and leave the rest of the document untouched.
+ */
+function escapeRawControlsInStrings(text: string): string {
+  let inString = false;
+  let escaped = false;
+  let out = "";
+  for (const ch of text) {
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      } else if (ch === "\n") {
+        out += "\\n";
+        continue;
+      } else if (ch === "\r") {
+        out += "\\r";
+        continue;
+      } else if (ch === "\t") {
+        out += "\\t";
+        continue;
+      }
+    } else if (ch === '"') {
+      inString = true;
+    }
+    out += ch;
+  }
+  return out;
+}
+
 export function parseWorkerReport(text: string): WorkerReport | undefined {
   const toolCalls = parseToolCallBlocks(text);
   const start = text.indexOf("{");
@@ -2181,7 +2401,11 @@ export function parseWorkerReport(text: string): WorkerReport | undefined {
   try {
     value = JSON.parse(text.slice(start, end + 1));
   } catch {
-    return toolCalls === undefined ? undefined : toolCallReport(text, toolCalls);
+    try {
+      value = JSON.parse(escapeRawControlsInStrings(text.slice(start, end + 1)));
+    } catch {
+      return toolCalls === undefined ? undefined : toolCallReport(text, toolCalls);
+    }
   }
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return toolCalls === undefined ? undefined : toolCallReport(text, toolCalls);

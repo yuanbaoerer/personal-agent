@@ -717,6 +717,170 @@ describe("task and assignment coordination", () => {
     assert.ok(services.runtime.submissions[0]?.text.includes("the living room"));
   });
 
+  it("lists receipt URLs the Worker may cite", async () => {
+    const sha = "a".repeat(40);
+    const source = `https://github.com/owner/repo/blob/${sha}/docs/21.md`;
+    const services = createServices({
+      github: { token: "token", allowedRepos: ["owner/repo"] },
+    });
+    const task = services.taskService.create({
+      ownerId: services.owner.id,
+      conversationId: services.conversation.id,
+      sourceKey: "source:proven-urls",
+      goal: "inspect the repo",
+      completionCriteria: "report",
+      mandate: { resources: ["chat", "github"], tools: ["github.read"] },
+    });
+    const { action } = services.actions.insert({
+      ownerId: services.owner.id,
+      conversationId: services.conversation.id,
+      taskId: task.id,
+      taskRevision: task.revision,
+      fencingToken: 1,
+      tool: "github.read",
+      args: { operation: "file", repo: "owner/repo", sha, path: "docs/21.md" },
+      argsHash: "hash",
+      expiresAt: "2099-01-01T00:10:00.000Z",
+      nonce: "nonce-proven",
+      createdAt: new Date().toISOString(),
+    });
+    services.store.db.run(
+      "UPDATE pa_actions SET status = 'succeeded', evidence_json = ?, external_ref = ? WHERE id = ?",
+      JSON.stringify({ operation: "file", repo: "owner/repo", commitSha: sha, source }),
+      source,
+      action.id,
+    );
+
+    const outcome = await services.taskService.handleDispatch({ taskId: task.id });
+
+    assert.equal(outcome.status, "done");
+    const text = services.runtime.submissions[0]?.text ?? "";
+    assert.match(text, /Verified receipt URLs/);
+    assert.ok(text.includes(source));
+  });
+
+  it("requeues one bounded repair when the verifier rejects a ready report", async () => {
+    const services = createServices({
+      github: { token: "token", allowedRepos: ["owner/repo"] },
+    });
+    const task = services.taskService.create({
+      ownerId: services.owner.id,
+      conversationId: services.conversation.id,
+      sourceKey: "source:repair-once",
+      goal: "inspect the repo",
+      completionCriteria: JSON.stringify({
+        verifier: "github-read",
+        repo: "owner/repo",
+        requiredEvidenceKinds: ["github"],
+      }),
+      mandate: { resources: ["chat", "github"], tools: ["github.read"] },
+    });
+    const first = services.tasks.claimNext(new Date().toISOString(), 60_000, 2);
+    assert.ok(first);
+    const report = {
+      status: "ready" as const,
+      summary: "repo checked",
+      evidence: [{ kind: "github", value: "https://github.com/owner/repo" }],
+    };
+    services.taskService.report(
+      first.assignment.id,
+      first.assignment.fencingToken,
+      first.assignment.taskRevision,
+      report,
+    );
+
+    assert.equal(services.tasks.get(task.id)?.status, "queued");
+    assert.match(
+      services.store.listRecentOutbox(10).map((row) => row.text).join("\n"),
+      /自动补一轮/,
+    );
+
+    const outcome = await services.taskService.handleDispatch({ taskId: task.id });
+    assert.equal(outcome.status, "done");
+    assert.match(
+      services.runtime.submissions.at(-1)?.text ?? "",
+      /Previous report was rejected: no succeeded github\.read action receipt/,
+    );
+
+    const second = services.tasks.listActiveAssignments(task.id)[0];
+    assert.ok(second);
+    services.taskService.report(
+      second.id,
+      second.fencingToken,
+      second.taskRevision,
+      report,
+    );
+    assert.equal(services.tasks.get(task.id)?.status, "needs_review");
+  });
+
+  it("repairs a structurally invalid ready report once", async () => {
+    const services = createServices();
+    const task = services.taskService.create({
+      ownerId: services.owner.id,
+      conversationId: services.conversation.id,
+      sourceKey: "source:repair-structural",
+      goal: "answer",
+      completionCriteria: "done",
+    });
+    const first = services.tasks.claimNext(new Date().toISOString(), 60_000, 2);
+    assert.ok(first);
+    const invalid = { status: "ready" as const, summary: "done", evidence: [] };
+    services.taskService.report(
+      first.assignment.id,
+      first.assignment.fencingToken,
+      first.assignment.taskRevision,
+      invalid,
+    );
+    assert.equal(services.tasks.get(task.id)?.status, "queued");
+    assert.match(
+      services.store.listRecentOutbox(10).map((row) => row.text).join("\n"),
+      /自动补一轮/,
+    );
+
+    const outcome = await services.taskService.handleDispatch({ taskId: task.id });
+    assert.equal(outcome.status, "done");
+    const second = services.tasks.listActiveAssignments(task.id)[0];
+    assert.ok(second);
+    services.taskService.report(
+      second.id,
+      second.fencingToken,
+      second.taskRevision,
+      invalid,
+    );
+    assert.equal(services.tasks.get(task.id)?.status, "failed");
+  });
+
+  it("retries once when the worker answer is not valid JSON", async () => {
+    const services = createServices();
+    const task = services.taskService.create({
+      ownerId: services.owner.id,
+      conversationId: services.conversation.id,
+      sourceKey: "source:invalid-json",
+      goal: "set the lamp",
+      completionCriteria: "lamp set",
+    });
+    services.runtime.defaultAnswer = { status: "answered", text: "not json at all" };
+
+    await services.taskService.handleDispatch({ taskId: task.id });
+    await services.effectDispatcher.drain(20);
+    // The repair dispatch runs immediately; both malformed answers then
+    // exhaust the single repair allowance.
+    assert.equal(services.runtime.submissions.length, 2);
+    assert.match(
+      services.runtime.submissions[1]?.text ?? "",
+      /Previous report was rejected: worker report was not valid JSON/,
+    );
+    assert.match(
+      services.store.listRecentOutbox(10).map((row) => row.text).join("\n"),
+      /自动补一轮/,
+    );
+    assert.equal(services.tasks.get(task.id)?.status, "failed");
+    assert.match(
+      services.store.listRecentOutbox(10).map((row) => row.text).join("\n"),
+      /任务失败：worker report was not valid JSON/,
+    );
+  });
+
   it("adopts a running assignment instead of dispatching a second worker", async () => {
     const services = createServices();
     const task = services.taskService.create({
