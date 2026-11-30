@@ -4,7 +4,7 @@ Personal Agent 是单 owner 自托管助手。默认 Node 服务通过飞书私�
 
 ## 当前实现
 
-以下核对到 2026-11-25 的 schedule 扩展（E1）。[当前 MVP 实施队列](docs/21-mvp-functional-ready.md#4-剩余实施队列)列出已交付项、负责人和下一项验收。**E1 是确定性测试，E3 是指定场景的真实使用，E4 是故障恢复证据**；一个场景通过，不替另一个场景签收。
+以下核对到 2026-11-25 的 schedule 扩展（E1；[#137](https://github.com/yuanbaoerer/personal-agent/pull/137) / [#138](https://github.com/yuanbaoerer/personal-agent/pull/138) 已合并）。[当前 MVP 实施队列](docs/21-mvp-functional-ready.md#4-剩余实施队列)列出已交付项、负责人和下一项验收。**E1 是确定性测试，E3 是指定场景的真实使用，E4 是故障恢复证据**；一个场景通过，不替另一个场景签收。
 
 | 工作线 | 已合并或已验证 | 未通过的门槛 / 跟踪 |
 | --- | --- | --- |
@@ -196,7 +196,7 @@ curl -fsS http://127.0.0.1:8787/healthz
 - `/schedule new <owner/name|internal> <HH:MM> <daily|weekdays|weekly> <内容> [--dow=mon] [--until=YYYY-MM-DD] [--tz=Area/City]`；`weekly` 必须指定 `--dow`（英文名或 1=周一 … 7=周日）。
 - `internal` 计划不绑定仓库，触发时创建 `state.summary` + `state` resource 的任务，使用 state-read verifier 核对 `state_snapshot`；计划暂停、编辑或取消后，尚未执行的状态读取在执行前被拒绝。
 - schema 29 重建 schedule policy/run 表以支持 `kind`、`weekly` 和 `weekday`；旧 GitHub 计划与 run 历史保留，回滚前的迁移测试覆盖数据保留。
-- `npm test`：673 个确定性测试通过。
+- `npm test`：674 个确定性测试通过；其中 schedule 子进程 SIGKILL 后重启不重复触发。
 - 证据边界：E1；真实飞书周期收件、真实模型费用、运行耗时和 owner 硬预算仍未验证，PA-08 保持 OPEN。
 
 **2026-11-18 验证（TaskCompletionVerifier / needs_review，PA-09 部分）：**
